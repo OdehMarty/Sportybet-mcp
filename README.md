@@ -38,7 +38,7 @@ opencode (AI agent)  <--stdio MCP-->  src/index.ts  (McpServer, zod schemas)
                                         └── src/config.ts, logger.ts, marketCatalogue.ts
 ```
 
-- **Node.js 24+ / TypeScript / `@modelcontextprotocol/sdk` / zod / native fetch**
+- **Node.js 20+ / TypeScript / `@modelcontextprotocol/sdk` / zod / native fetch**
 - MCP runs over **stdio**; logs go to stderr as structured JSON
 - Every external response is normalized into internal types
   (`SportyBetFixture`, `SportyBetMarket`, `SportyBetOutcome`,
@@ -116,7 +116,7 @@ npm run dev        # run server in dev mode (tsx)
 npm run smoke      # end-to-end check against live SportyBet (tools + booking)
 ```
 
-Requirements: Node.js 24+.
+Requirements: Node.js 20+.
 
 ## 6. Environment variables
 
@@ -135,6 +135,39 @@ Copy `.env.example` to `.env` (optional — everything has a working default):
 | `SPORTYBET_TZ_OFFSET_MIN` | `60` | Local timezone offset (WAT) used for date filtering |
 
 `.env` is git-ignored. No credentials are required or hard-coded.
+
+## Vercel deployment (HTTP MCP)
+
+The Streamable HTTP MCP endpoint is `https://sportybet-mcp.vercel.app/api/mcp`.
+It runs statelessly: each HTTP request creates a fresh MCP server, so clients
+do not need a persistent session store. `POST` handles MCP requests; `GET`
+and `DELETE` are not supported. The root URL does not serve the local `dist/`
+build.
+
+Connect using an HTTP-capable MCP client. For Cursor, add this to
+`.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "sportybet": {
+      "url": "https://sportybet-mcp.vercel.app/api/mcp"
+    }
+  }
+}
+```
+
+In Claude Desktop, add the endpoint as a remote MCP connector in Settings.
+Claude Code can connect with
+`claude mcp add --transport http sportybet https://sportybet-mcp.vercel.app/api/mcp`.
+No SportyBet credentials are required.
+
+Local MCP clients can continue using stdio without changes:
+
+```bash
+npm run build
+npm start
+```
 
 ## 7. OpenCode configuration
 
