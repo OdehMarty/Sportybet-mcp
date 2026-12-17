@@ -31,6 +31,7 @@ function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown
     return {
       ok: status >= 200 && status < 300,
       status,
+      headers: new Headers(),
       text: async () => (body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)),
     } as unknown as Response;
   }) as typeof fetch;
@@ -116,11 +117,19 @@ test("malformed JSON response maps to MALFORMED_RESPONSE", async () => {
   );
 });
 
-test("upstream bizCode rejection surfaces as UPSTREAM error", async () => {
+test("upstream bizCode rejection includes validation stage and response diagnostics", async () => {
   mockFetch(() => ({ status: 200, body: { bizCode: 5001, message: "event not open" } }));
   const client = testClient();
   await assert.rejects(
-    () => client.getFixtures(),
-    (err: SportyBetError) => err.code === "UPSTREAM" && err.message.includes("event not open"),
+    () => client.getFixtures({ stage: "validate_fetch" }),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "UPSTREAM");
+      assert.match(err.message, /event not open/);
+      assert.equal(err.stage, "validate_fetch");
+      assert.equal(err.httpStatus, 200);
+      assert.match(err.upstreamResponseBody ?? "", /event not open/);
+      assert.match(err.action, /Check the selected event/);
+      return true;
+    },
   );
 });

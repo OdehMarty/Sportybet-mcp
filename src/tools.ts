@@ -144,7 +144,7 @@ export async function sportybetGetOdds(
 ): Promise<ToolResult> {
   const ids = [...new Set(args.eventIds.slice(0, 50))];
   if (!ids.length) return fail("NO_EVENT_IDS", "Provide at least one eventId.", "Call sportybet_get_fixtures first.");
-  const fixtures = await client.getFixtures();
+  const fixtures = await client.getFixtures({ stage: "odds_fetch" });
   const byId = new Map(fixtures.map((f) => [f.eventId, f]));
   const found = ids.filter((id) => byId.has(id)).map((id) => byId.get(id)!);
   const missing = ids.filter((id) => !byId.has(id));
@@ -245,7 +245,11 @@ export async function sportybetBookBet(
   }
 
   const marketIds = [...new Set([...selections.map((s) => s.marketId), ...DEFAULT_MARKET_IDS])];
-  const fixtures = await client.getFixtures({ marketIds, maxPages: 20 });
+  const fixtures = await client.getFixtures({
+    marketIds,
+    maxPages: 20,
+    stage: "validate_fetch",
+  });
 
   const validation = validateSelections(selections, fixtures);
   if (!validation.valid) {

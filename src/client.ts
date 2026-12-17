@@ -27,25 +27,70 @@ export class SportyBetError extends Error {
   constructor(
     public readonly code: string,
     message: string,
-    public readonly action?: string,
+    public readonly action: string,
+    public readonly stage: SportyBetStage,
     public readonly retryable = false,
+    public readonly httpStatus?: number,
+    public readonly upstreamResponseBody?: string,
+    public readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "SportyBetError";
   }
 }
 
+export type SportyBetStage =
+  | "fixtures_fetch"
+  | "markets_fetch"
+  | "odds_fetch"
+  | "validate_fetch"
+  | "booking_post"
+  | "booking_status_fetch";
+
 export interface FixturesRequest {
   marketIds?: string[];
   timelineHours?: number;
   pageSize?: number;
   maxPages?: number;
+  stage?: SportyBetStage;
 }
 
 const SPORT_ID = "sr:sport:1";
 const MAX_PAGE_SIZE = 100;
 const MAX_PAGES = 5;
 const DEFAULT_TIMELINE_HOURS = 720;
+const SENSITIVE_KEY_RE = /(authorization|cookie|token|secret|password|api.?key|otp|pin|share.?code|booking.?code)/i;
+
+function safeResponseBody(text: string): string {
+  let safeText = text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const redact = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(redact);
+      if (!value || typeof value !== "object") return value;
+      return Object.fromEntries(
+        Object.entries(value).map(([key, child]) => [
+          key,
+          SENSITIVE_KEY_RE.test(key) ? "[REDACTED]" : redact(child),
+        ]),
+      );
+    };
+    safeText = JSON.stringify(redact(parsed));
+  } catch {
+    safeText = text.replace(
+      /(authorization|cookie|token|secret|password|api.?key|otp|pin)\s*[:=]\s*[^,\s;]+/gi,
+      "$1=[REDACTED]",
+    );
+  }
+  return safeText.slice(0, 500);
+}
+
+export function sanitizeDiagnosticText(value: string | undefined): string | undefined {
+  return value?.replace(
+    /(authorization|cookie|token|secret|password|api.?key|otp|pin)\s*[:=]\s*[^,\s;]+/gi,
+    "$1=[REDACTED]",
+  );
+}
 
 export class SportyBetClient {
   private lastRequestAt = 0;
@@ -86,6 +131,7 @@ export class SportyBetClient {
 
   private async request<T>(
     path: string,
+    stage: SportyBetStage,
     init: RequestInit & { retry?: boolean } = {},
   ): Promise<T> {
     const { retry = true, ...rest } = init;
@@ -103,6 +149,7 @@ export class SportyBetClient {
       try {
         const res = await fetch(url, { ...rest, headers: this.headers(), signal: controller.signal });
         const text = await res.text();
+        const responseBody = safeResponseBody(text);
         const latencyMs = Date.now() - started;
 
         let body: unknown = null;
@@ -125,7 +172,13 @@ export class SportyBetClient {
             await this.backoff(attempts, status);
             continue;
           }
-          throw this.httpError(status, body);
+          throw this.httpError(
+            status,
+            body,
+            stage,
+            responseBody,
+            this.retryAfterSeconds(res.headers.get("retry-after")),
+          );
         }
 
         logger.debug({ request: rest.method ?? "GET", status: res.status, latencyMs });
@@ -136,7 +189,15 @@ export class SportyBetClient {
             await this.backoff(attempts, res.status);
             continue;
           }
-          throw new SportyBetError("MALFORMED_RESPONSE", errMsg, "Try again later; the upstream API may be misbehaving.", true);
+          throw new SportyBetError(
+            "MALFORMED_RESPONSE",
+            errMsg,
+            "Try again later; the upstream API may be misbehaving.",
+            stage,
+            true,
+            res.status,
+            responseBody,
+          );
         }
         return body as T;
       } catch (err) {
@@ -152,6 +213,7 @@ export class SportyBetClient {
             "TIMEOUT",
             `SportyBet request timed out after ${timeoutMs}ms.`,
             "Check your network connection and try again.",
+            stage,
             true,
           );
         }
@@ -165,6 +227,7 @@ export class SportyBetClient {
           "NETWORK",
           `Could not reach SportyBet: ${networkError}`,
           "Check your network connection and try again.",
+          stage,
           true,
         );
       } finally {
@@ -182,21 +245,35 @@ export class SportyBetClient {
     await sleep(wait + jitter);
   }
 
-  private httpError(status: number, body: unknown): SportyBetError {
+  private retryAfterSeconds(value: string | null): number | undefined {
+    if (!value) return undefined;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+    const date = Date.parse(value);
+    return Number.isFinite(date) ? Math.max(0, Math.ceil((date - Date.now()) / 1000)) : undefined;
+  }
+
+  private httpError(
+    status: number,
+    body: unknown,
+    stage: SportyBetStage,
+    responseBody: string,
+    retryAfterSeconds?: number,
+  ): SportyBetError {
     const message = this.messageFrom(body);
     switch (status) {
       case 400:
-        return new SportyBetError("BAD_REQUEST", message ?? "SportyBet rejected the request (HTTP 400).", "Check the request parameters and retry.");
+        return new SportyBetError("BAD_REQUEST", message ?? "SportyBet rejected the request (HTTP 400).", "Check the request parameters and retry.", stage, false, status, responseBody);
       case 401:
-        return new SportyBetError("UNAUTHORIZED", message ?? "SportyBet requires authentication (HTTP 401).", "No credentials are configured for this server; check whether the endpoint now requires a key.");
+        return new SportyBetError("UNAUTHORIZED", message ?? "SportyBet requires authentication (HTTP 401).", "No credentials are configured for this server; check whether the endpoint now requires a key.", stage, false, status, responseBody);
       case 403:
-        return new SportyBetError("FORBIDDEN", message ?? "SportyBet refused the request (HTTP 403).", "The endpoint may have changed or the region is blocked.");
+        return new SportyBetError("FORBIDDEN", message ?? "SportyBet refused the request (HTTP 403).", "The endpoint may have changed or the region is blocked.", stage, false, status, responseBody);
       case 404:
-        return new SportyBetError("NOT_FOUND", message ?? "SportyBet endpoint not found (HTTP 404).", "The API path may have changed; see README 'API source'.");
+        return new SportyBetError("NOT_FOUND", message ?? "SportyBet endpoint not found (HTTP 404).", "The API path may have changed; see README 'API source'.", stage, false, status, responseBody);
       case 429:
-        return new SportyBetError("RATE_LIMITED", message ?? "SportyBet rate limit reached (HTTP 429).", "Wait a moment and retry with fewer requests.");
+        return new SportyBetError("RATE_LIMITED", message ?? "SportyBet rate limit reached (HTTP 429).", "SportyBet is throttling requests. Wait 10-15 minutes before retrying. Do not retry immediately; repeated attempts may extend the block.", stage, false, status, responseBody, retryAfterSeconds);
       default:
-        return new SportyBetError("SERVER_ERROR", message ?? `SportyBet returned HTTP ${status}.`, "Retry later; if it persists the upstream API may be down.", true);
+        return new SportyBetError("SERVER_ERROR", message ?? `SportyBet returned HTTP ${status}.`, "Retry later; if it persists the upstream API may be down.", stage, true, status, responseBody);
     }
   }
 
@@ -209,13 +286,26 @@ export class SportyBetClient {
     return null;
   }
 
-  private bizError(body: unknown): SportyBetError | null {
+  private bizError(
+    body: unknown,
+    stage: SportyBetStage,
+    httpStatus = 200,
+    responseBody = safeResponseBody(JSON.stringify(body)),
+  ): SportyBetError | null {
     if (body && typeof body === "object") {
       const b = body as Record<string, unknown>;
       const bizCode = Number(b.bizCode);
       if (bizCode && bizCode !== 10000) {
         const msg = typeof b.message === "string" ? b.message : `bizCode ${bizCode}`;
-        return new SportyBetError("UPSTREAM", `SportyBet rejected the request: ${msg}`, "The request may be malformed or the fixture/market may no longer exist.");
+        return new SportyBetError(
+          "UPSTREAM",
+          `SportyBet rejected the request: ${msg}`,
+          "Check the selected event and market, then retry later if the upstream service continues to reject the request.",
+          stage,
+          false,
+          httpStatus,
+          responseBody,
+        );
       }
     }
     return null;
@@ -263,10 +353,12 @@ export class SportyBetClient {
           timeline: String(timelineHours),
           _t: String(Date.now()),
         });
+        const stage = req.stage ?? "fixtures_fetch";
         const raw = await this.request<RawUpcomingResponse>(
           `/factsCenter/pcUpcomingEvents?${params.toString()}`,
+          stage,
         );
-        const bizError = this.bizError(raw);
+        const bizError = this.bizError(raw, stage);
         if (bizError) throw bizError;
         fixtures = flattenFixtures(raw.data?.tournaments);
         this.cacheSet(key, fixtures);
@@ -278,8 +370,12 @@ export class SportyBetClient {
   }
 
   /** Find a specific event by id. Returns null when the event is not in the upcoming catalogue. */
-  async findEvent(eventId: string, marketIds?: string[]): Promise<SportyBetFixture | null> {
-    const all = await this.getFixtures({ marketIds });
+  async findEvent(
+    eventId: string,
+    marketIds?: string[],
+    stage: SportyBetStage = "markets_fetch",
+  ): Promise<SportyBetFixture | null> {
+    const all = await this.getFixtures({ marketIds, stage });
     return all.find((f) => f.eventId === eventId) ?? null;
   }
 
@@ -290,7 +386,7 @@ export class SportyBetClient {
    */
   async createBooking(selections: SportyBetSelection[]): Promise<SportyBetBooking> {
     if (!selections.length) {
-      throw new SportyBetError("EMPTY_SELECTION", "No selections provided.", "Provide at least one selection.");
+      throw new SportyBetError("EMPTY_SELECTION", "No selections provided.", "Provide at least one selection.", "booking_post");
     }
     const payload = {
       selections: selections.map((s) => ({
@@ -300,18 +396,23 @@ export class SportyBetClient {
         outcomeId: s.outcomeId,
       })),
     };
-    const raw = await this.request<RawBookingResponse>("/orders/share", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      retry: false,
-    });
-    const bizError = this.bizError(raw);
+    const raw = await this.request<RawBookingResponse>(
+      "/orders/share",
+      "booking_post",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        retry: false,
+      },
+    );
+    const bizError = this.bizError(raw, "booking_post");
     if (bizError) throw bizError;
     if (!raw.data?.shareCode) {
       throw new SportyBetError(
         "NO_BOOKING_CODE",
         "SportyBet did not return a booking code.",
         "The selections may have changed (odds moved or market closed). Refresh and rebuild.",
+        "booking_post",
       );
     }
     return normalizeBooking(raw.data);
@@ -321,13 +422,13 @@ export class SportyBetClient {
   async getBooking(code: string): Promise<SportyBetBooking> {
     const clean = code.trim().toUpperCase();
     if (!/^[A-Z0-9]{4,12}$/.test(clean)) {
-      throw new SportyBetError("INVALID_BOOKING_CODE", `"${code}" does not look like a SportyBet booking code.`, "Booking codes are 4-12 uppercase letters/digits.");
+      throw new SportyBetError("INVALID_BOOKING_CODE", `"${code}" does not look like a SportyBet booking code.`, "Booking codes are 4-12 uppercase letters/digits.", "booking_status_fetch");
     }
-    const raw = await this.request<RawBookingResponse>(`/orders/share/${encodeURIComponent(clean)}`);
-    const bizError = this.bizError(raw);
+    const raw = await this.request<RawBookingResponse>(`/orders/share/${encodeURIComponent(clean)}`, "booking_status_fetch");
+    const bizError = this.bizError(raw, "booking_status_fetch");
     if (bizError) throw bizError;
     if (!raw.data?.shareCode) {
-      throw new SportyBetError("BOOKING_NOT_FOUND", `Booking code ${clean} was not found or has expired.`, "Re-create the booking code or check the code spelling.");
+      throw new SportyBetError("BOOKING_NOT_FOUND", `Booking code ${clean} was not found or has expired.`, "Re-create the booking code or check the code spelling.", "booking_status_fetch");
     }
     return normalizeBooking(raw.data);
   }
