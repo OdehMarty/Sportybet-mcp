@@ -12,6 +12,9 @@ export interface AppConfig {
   maxRetries: number;
   cacheTtlMs: number;
   tzOffsetMinutes: number;
+  sharedRateLimitMax: number;
+  sharedRateLimitWindowSeconds: number;
+  egressIpBucket: string;
 }
 
 const DEFAULTS = {
@@ -24,6 +27,9 @@ const DEFAULTS = {
   SPORTYBET_MAX_RETRIES: "3",
   SPORTYBET_CACHE_TTL_MS: "90000",
   SPORTYBET_TZ_OFFSET_MIN: "60",
+  SPORTYBET_SHARED_RATE_LIMIT_MAX: "120",
+  SPORTYBET_SHARED_RATE_LIMIT_WINDOW_SECONDS: "60",
+  SPORTYBET_EGRESS_IP_BUCKET: "default",
 };
 
 function num(value: string | undefined, fallback: string): number {
@@ -65,5 +71,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRetries: num(env.SPORTYBET_MAX_RETRIES, DEFAULTS.SPORTYBET_MAX_RETRIES),
     cacheTtlMs: num(env.SPORTYBET_CACHE_TTL_MS, DEFAULTS.SPORTYBET_CACHE_TTL_MS),
     tzOffsetMinutes: num(env.SPORTYBET_TZ_OFFSET_MIN, DEFAULTS.SPORTYBET_TZ_OFFSET_MIN),
+    sharedRateLimitMax: Math.max(
+      1,
+      Math.floor(num(env.SPORTYBET_SHARED_RATE_LIMIT_MAX, DEFAULTS.SPORTYBET_SHARED_RATE_LIMIT_MAX)),
+    ),
+    sharedRateLimitWindowSeconds: Math.max(
+      1,
+      Math.floor(
+        num(
+          env.SPORTYBET_SHARED_RATE_LIMIT_WINDOW_SECONDS,
+          DEFAULTS.SPORTYBET_SHARED_RATE_LIMIT_WINDOW_SECONDS,
+        ),
+      ),
+    ),
+    egressIpBucket: (env.SPORTYBET_EGRESS_IP_BUCKET ?? DEFAULTS.SPORTYBET_EGRESS_IP_BUCKET).trim() || "default",
   };
 }

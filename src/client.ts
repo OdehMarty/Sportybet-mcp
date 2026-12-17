@@ -16,10 +16,15 @@
  */
 import { loadConfig, type AppConfig } from "./config.js";
 import { logger } from "./logger.js";
+import { safeResponseBody } from "./diagnostics.js";
 import { flattenFixtures, normalizeBooking } from "./normalizers.js";
 import type { RawBookingResponse, RawUpcomingResponse } from "./rawTypes.js";
 import type { SportyBetBooking, SportyBetFixture, SportyBetSelection } from "./types.js";
 import { DEFAULT_MARKET_IDS } from "./marketCatalogue.js";
+import {
+  createSharedStore,
+  type SharedStore,
+} from "./sharedStore.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -60,69 +65,124 @@ const SPORT_ID = "sr:sport:1";
 const MAX_PAGE_SIZE = 100;
 const MAX_PAGES = 5;
 const DEFAULT_TIMELINE_HOURS = 720;
-const SENSITIVE_KEY_RE = /(authorization|cookie|token|secret|password|api.?key|otp|pin|share.?code|booking.?code)/i;
-
-function safeResponseBody(text: string): string {
-  let safeText = text;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    const redact = (value: unknown): unknown => {
-      if (Array.isArray(value)) return value.map(redact);
-      if (!value || typeof value !== "object") return value;
-      return Object.fromEntries(
-        Object.entries(value).map(([key, child]) => [
-          key,
-          SENSITIVE_KEY_RE.test(key) ? "[REDACTED]" : redact(child),
-        ]),
-      );
-    };
-    safeText = JSON.stringify(redact(parsed));
-  } catch {
-    safeText = text.replace(
-      /(authorization|cookie|token|secret|password|api.?key|otp|pin)\s*[:=]\s*[^,\s;]+/gi,
-      "$1=[REDACTED]",
-    );
-  }
-  return safeText.slice(0, 500);
-}
-
-export function sanitizeDiagnosticText(value: string | undefined): string | undefined {
-  return value?.replace(
-    /(authorization|cookie|token|secret|password|api.?key|otp|pin)\s*[:=]\s*[^,\s;]+/gi,
-    "$1=[REDACTED]",
-  );
-}
+const inFlightFixturePages = new Map<string, Promise<SportyBetFixture[]>>();
 
 export class SportyBetClient {
   private lastRequestAt = 0;
   private inflight = 0;
   private readonly cache = new Map<string, { at: number; fixtures: SportyBetFixture[] }>();
+  private storeOperational = true;
+  private memoryCooldownUntil = 0;
 
-  constructor(private readonly cfg: AppConfig = loadConfig()) {}
+  constructor(
+    private readonly cfg: AppConfig = loadConfig(),
+    private readonly sharedStore: SharedStore | null = createSharedStore(),
+  ) {}
 
   private get baseUrl(): string {
     return `${this.cfg.apiBaseUrl}/api/${this.cfg.region}`;
   }
 
   private headers(): Record<string, string> {
+    const origin = new URL(this.cfg.apiBaseUrl).origin;
     const h: Record<string, string> = {
       Accept: "application/json",
       "Content-Type": "application/json",
       "Current-Country": this.cfg.region.toUpperCase(),
+      Origin: origin,
+      Referer: `${origin}/`,
+      "User-Agent": "SportyBet-MCP/1.0.0",
     };
     return h;
   }
 
   /** Token-bucket style pacing: min interval between requests + concurrency cap. */
-  private async acquireSlot(): Promise<void> {
+  private async acquireSlot(stage: SportyBetStage): Promise<void> {
     for (;;) {
       const wait = this.lastRequestAt + this.cfg.minRequestIntervalMs - Date.now();
       if (this.inflight < this.cfg.maxConcurrentRequests && wait <= 0) {
         this.lastRequestAt = Date.now();
         this.inflight++;
+        if (this.sharedStore && this.storeOperational) {
+          try {
+            const result = await this.sharedStore.takeRateLimitSlot(
+              this.rateLimitKey,
+              this.cfg.sharedRateLimitMax,
+              this.cfg.sharedRateLimitWindowSeconds,
+            );
+            if (!result.allowed) {
+              this.releaseSlot();
+              throw new SportyBetError(
+                "RATE_LIMITED",
+                "The shared SportyBet request budget is exhausted.",
+                "Wait for the shared request window to reset before retrying.",
+                stage,
+                false,
+                undefined,
+                undefined,
+                result.retryAfterSeconds,
+              );
+            }
+          } catch (error) {
+            if (error instanceof SportyBetError) throw error;
+            this.disableSharedStore("rate limiter");
+          }
+        }
         return;
       }
       await sleep(Math.max(wait, 25));
+    }
+  }
+
+  private get rateLimitKey(): string {
+    return `sportybet:v1:rate:${this.cfg.region}:${this.cfg.egressIpBucket}`;
+  }
+
+  private get cooldownKey(): string {
+    return `sportybet:v1:cooldown:${this.cfg.region}:${this.cfg.egressIpBucket}`;
+  }
+
+  private disableSharedStore(operation: string): void {
+    if (!this.storeOperational) return;
+    this.storeOperational = false;
+    logger.warn({
+      message: `Shared store ${operation} failed; falling back to in-memory behavior.`,
+      errorCode: "SHARED_STORE_UNAVAILABLE",
+    });
+  }
+
+  private async assertNotCoolingDown(stage: SportyBetStage): Promise<void> {
+    let until = this.memoryCooldownUntil;
+    if (this.sharedStore && this.storeOperational) {
+      try {
+        until = Math.max(until, (await this.sharedStore.getCooldown(this.cooldownKey)) ?? 0);
+      } catch {
+        this.disableSharedStore("cooldown lookup");
+      }
+    }
+    const remaining = Math.ceil((until - Date.now()) / 1000);
+    if (remaining > 0) {
+      throw this.rateLimitError(
+        "SportyBet throttling cooldown is active.",
+        stage,
+        undefined,
+        "",
+        remaining,
+      );
+    }
+  }
+
+  private async recordRateLimit(error: SportyBetError): Promise<void> {
+    if (error.code !== "RATE_LIMITED") return;
+    const cooldownSeconds = Math.max(1, error.retryAfterSeconds ?? 600);
+    const until = Date.now() + cooldownSeconds * 1000;
+    this.memoryCooldownUntil = Math.max(this.memoryCooldownUntil, until);
+    if (this.sharedStore && this.storeOperational) {
+      try {
+        await this.sharedStore.setCooldown(this.cooldownKey, until);
+      } catch {
+        this.disableSharedStore("cooldown write");
+      }
     }
   }
 
@@ -143,7 +203,8 @@ export class SportyBetClient {
 
     for (;;) {
       attempts++;
-      await this.acquireSlot();
+      await this.assertNotCoolingDown(stage);
+      await this.acquireSlot(stage);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const started = Date.now();
@@ -163,13 +224,15 @@ export class SportyBetClient {
         if (!res.ok) {
           const status = res.status;
           if (status === 429) {
-            throw this.httpError(
+            const error = this.httpError(
               status,
               body,
               stage,
               responseBody,
               this.retryAfterSeconds(res.headers.get("retry-after")),
             );
+            await this.recordRateLimit(error);
+            throw error;
           }
           logger.warn({
             request: rest.method ?? "GET",
@@ -211,13 +274,15 @@ export class SportyBetClient {
         }
         const upstreamMessage = this.messageFrom(body);
         if (upstreamMessage && /rate limit/i.test(upstreamMessage)) {
-          throw this.rateLimitError(
+          const error = this.rateLimitError(
             upstreamMessage,
             stage,
             res.status,
             responseBody,
             this.retryAfterSeconds(res.headers.get("retry-after")),
           );
+          await this.recordRateLimit(error);
+          throw error;
         }
         return body as T;
       } catch (err) {
@@ -306,14 +371,15 @@ export class SportyBetClient {
   private rateLimitError(
     message: string,
     stage: SportyBetStage,
-    httpStatus: number,
-    responseBody: string,
+    httpStatus?: number,
+    responseBody = "",
     retryAfterSeconds?: number,
+    action = "SportyBet is throttling requests. Wait 10-15 minutes before retrying. Do not retry immediately; repeated attempts extend the block.",
   ): SportyBetError {
     return new SportyBetError(
       "RATE_LIMITED",
       message,
-      "SportyBet is throttling requests. Wait 10-15 minutes before retrying. Do not retry immediately; repeated attempts extend the block.",
+      action,
       stage,
       false,
       httpStatus,
@@ -364,22 +430,91 @@ export class SportyBetClient {
     return null;
   }
 
-  private cacheKey(marketIds: string[], page: number): string {
-    return `${marketIds.join(",")}:${page}`;
+  private cacheKey(
+    marketIds: string[],
+    page: number,
+    pageSize: number,
+    timelineHours: number,
+  ): string {
+    const markets = [...marketIds].sort().join(",");
+    return `sportybet:v1:fixtures:${this.cfg.region}:${markets}:${pageSize}:${timelineHours}:${page}`;
   }
 
-  private cacheGet(key: string): SportyBetFixture[] | null {
+  private async cacheGet(key: string): Promise<SportyBetFixture[] | null> {
     const hit = this.cache.get(key);
-    if (!hit) return null;
-    if (Date.now() - hit.at > this.cfg.cacheTtlMs) {
-      this.cache.delete(key);
+    if (hit && Date.now() - hit.at <= this.cfg.cacheTtlMs) return hit.fixtures;
+    if (hit) this.cache.delete(key);
+
+    if (this.cfg.cacheTtlMs <= 0 || !this.sharedStore || !this.storeOperational) {
       return null;
     }
-    return hit.fixtures;
+    try {
+      const fixtures = await this.sharedStore.getFixturePage(key);
+      if (fixtures) this.cache.set(key, { at: Date.now(), fixtures });
+      return fixtures;
+    } catch {
+      this.disableSharedStore("fixture cache read");
+      return null;
+    }
   }
 
-  private cacheSet(key: string, fixtures: SportyBetFixture[]): void {
+  private async cacheSet(key: string, fixtures: SportyBetFixture[]): Promise<void> {
     this.cache.set(key, { at: Date.now(), fixtures });
+    if (this.cfg.cacheTtlMs <= 0 || !this.sharedStore || !this.storeOperational) return;
+    try {
+      await this.sharedStore.setFixturePage(
+        key,
+        fixtures,
+        Math.ceil(this.cfg.cacheTtlMs / 1000),
+      );
+    } catch {
+      this.disableSharedStore("fixture cache write");
+    }
+  }
+
+  private async getFixturePage(
+    marketIds: string[],
+    page: number,
+    pageSize: number,
+    timelineHours: number,
+    stage: SportyBetStage,
+  ): Promise<SportyBetFixture[]> {
+    const key = this.cacheKey(marketIds, page, pageSize, timelineHours);
+    const existing = inFlightFixturePages.get(key);
+    if (existing) return existing;
+
+    const pending = (async () => {
+      const cached = await this.cacheGet(key);
+      if (cached) return cached;
+
+      const params = new URLSearchParams({
+        sportId: SPORT_ID,
+        marketId: marketIds.join(","),
+        pageSize: String(pageSize),
+        pageNum: String(page),
+        todayGames: "false",
+        timeline: String(timelineHours),
+        _t: String(Date.now()),
+      });
+      const raw = await this.request<RawUpcomingResponse>(
+        `/factsCenter/pcUpcomingEvents?${params.toString()}`,
+        stage,
+      );
+      const bizError = this.bizError(raw, stage);
+      if (bizError) throw bizError;
+      const fixtures = flattenFixtures(raw.data?.tournaments);
+      await this.cacheSet(key, fixtures);
+      return fixtures;
+    })();
+
+    inFlightFixturePages.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (inFlightFixturePages.get(key) === pending) {
+        inFlightFixturePages.delete(key);
+      }
+    }
   }
 
   /**
@@ -393,30 +528,16 @@ export class SportyBetClient {
     const maxPages = Math.min(req.maxPages ?? MAX_PAGES, 20);
     const requiredEventIds = req.eventIds ? new Set(req.eventIds) : undefined;
     const all: SportyBetFixture[] = [];
+    const stage = req.stage ?? "fixtures_fetch";
 
     for (let page = 1; page <= maxPages; page++) {
-      const key = this.cacheKey(marketIds, page);
-      let fixtures = this.cacheGet(key);
-      if (!fixtures) {
-        const params = new URLSearchParams({
-          sportId: SPORT_ID,
-          marketId: marketIds.join(","),
-          pageSize: String(pageSize),
-          pageNum: String(page),
-          todayGames: "false",
-          timeline: String(timelineHours),
-          _t: String(Date.now()),
-        });
-        const stage = req.stage ?? "fixtures_fetch";
-        const raw = await this.request<RawUpcomingResponse>(
-          `/factsCenter/pcUpcomingEvents?${params.toString()}`,
-          stage,
-        );
-        const bizError = this.bizError(raw, stage);
-        if (bizError) throw bizError;
-        fixtures = flattenFixtures(raw.data?.tournaments);
-        this.cacheSet(key, fixtures);
-      }
+      const fixtures = await this.getFixturePage(
+        marketIds,
+        page,
+        pageSize,
+        timelineHours,
+        stage,
+      );
       all.push(...fixtures);
       if (requiredEventIds) {
         for (const fixture of fixtures) requiredEventIds.delete(fixture.eventId);

@@ -4,6 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SportyBetClient, SportyBetError } from "../src/client.js";
 import { loadConfig } from "../src/config.js";
+import type { SharedStore, SharedRateLimitResult } from "../src/sharedStore.js";
+import type { SportyBetFixture } from "../src/types.js";
 
 const fixtureFile = (name: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"));
 
@@ -21,6 +23,38 @@ function testClient() {
 
 type FetchCall = { url: string; init?: RequestInit };
 const calls: FetchCall[] = [];
+
+class TestSharedStore implements SharedStore {
+  readonly pages = new Map<string, SportyBetFixture[]>();
+  readonly cooldowns = new Map<string, number>();
+  rateLimitAllowed = true;
+  unavailable = false;
+
+  async getFixturePage(key: string) {
+    if (this.unavailable) throw new Error("store unavailable");
+    return this.pages.get(key) ?? null;
+  }
+
+  async setFixturePage(key: string, fixtures: SportyBetFixture[]) {
+    if (this.unavailable) throw new Error("store unavailable");
+    this.pages.set(key, fixtures);
+  }
+
+  async getCooldown(key: string) {
+    if (this.unavailable) throw new Error("store unavailable");
+    return this.cooldowns.get(key) ?? null;
+  }
+
+  async setCooldown(key: string, until: number) {
+    if (this.unavailable) throw new Error("store unavailable");
+    this.cooldowns.set(key, until);
+  }
+
+  async takeRateLimitSlot(): Promise<SharedRateLimitResult> {
+    if (this.unavailable) throw new Error("store unavailable");
+    return { allowed: this.rateLimitAllowed, retryAfterSeconds: 30 };
+  }
+}
 
 function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown; headers?: HeadersInit }) {
   calls.length = 0;
@@ -60,6 +94,78 @@ test("event-targeted fixture fetch stops once requested events are found", async
   });
   assert.equal(fixtures.length, 100);
   assert.equal(calls.length, 1, "should stop after the page containing every requested event");
+});
+
+test("shared fixture cache serves a second client without another upstream request", async () => {
+  mockFetch(() => ({ status: 200, body: fixtureFile("fixtures.json") }));
+  const store = new TestSharedStore();
+  const config = loadConfig({
+    SPORTYBET_MIN_INTERVAL_MS: "0",
+    SPORTYBET_CACHE_TTL_MS: "90000",
+  });
+  const first = await new SportyBetClient(config, store).getFixtures();
+  const second = await new SportyBetClient(config, store).getFixtures();
+  assert.ok(first.length > 0);
+  assert.deepEqual(second, first);
+  assert.equal(calls.length, 1, "second client should read the shared page cache");
+});
+
+test("in-flight fixture requests share one upstream fetch", async () => {
+  mockFetch(() => ({ status: 200, body: fixtureFile("fixtures.json") }));
+  const client = testClient();
+  const [first, second] = await Promise.all([
+    client.getFixtures(),
+    client.getFixtures(),
+  ]);
+  assert.deepEqual(second, first);
+  assert.equal(calls.length, 1);
+});
+
+test("shared cooldown short-circuits subsequent upstream requests", async () => {
+  mockFetch(() => ({
+    status: 200,
+    body: { bizCode: 5001, message: "Rate limit exceeded" },
+  }));
+  const store = new TestSharedStore();
+  const config = loadConfig({ SPORTYBET_MIN_INTERVAL_MS: "0" });
+  await assert.rejects(() => new SportyBetClient(config, store).getFixtures(), (err: SportyBetError) => err.code === "RATE_LIMITED");
+  await assert.rejects(() => new SportyBetClient(config, store).getFixtures(), (err: SportyBetError) => {
+    assert.equal(err.code, "RATE_LIMITED");
+    assert.match(err.message, /cooldown is active/i);
+    assert.ok((err.retryAfterSeconds ?? 0) > 0);
+    return true;
+  });
+  assert.equal(calls.length, 1, "cooldown must prevent another outbound fetch");
+  assert.ok(store.cooldowns.size > 0);
+});
+
+test("shared store failure falls back to in-memory limiter and upstream request", async () => {
+  mockFetch(() => ({ status: 200, body: fixtureFile("fixtures.json") }));
+  const store = new TestSharedStore();
+  store.unavailable = true;
+  const fixtures = await new SportyBetClient(
+    loadConfig({ SPORTYBET_MIN_INTERVAL_MS: "0" }),
+    store,
+  ).getFixtures();
+  assert.ok(fixtures.length > 0);
+  assert.equal(calls.length, 1);
+});
+
+test("shared rate limiter rejects before making an upstream request", async () => {
+  mockFetch(() => ({ status: 200, body: fixtureFile("fixtures.json") }));
+  const store = new TestSharedStore();
+  store.rateLimitAllowed = false;
+  const client = new SportyBetClient(
+    loadConfig({ SPORTYBET_MIN_INTERVAL_MS: "0" }),
+    store,
+  );
+  await assert.rejects(() => client.getFixtures(), (err: SportyBetError) => {
+    assert.equal(err.code, "RATE_LIMITED");
+    assert.equal(err.retryAfterSeconds, 30);
+    assert.match(err.action, /shared request window/);
+    return true;
+  });
+  assert.equal(calls.length, 0);
 });
 
 test("HTTP 429 maps to RATE_LIMITED with stage and Retry-After and is not retried", async () => {

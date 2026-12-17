@@ -15,8 +15,8 @@ import { loadConfig, type AppConfig } from "./config.js";
 import {
   SportyBetClient,
   SportyBetError,
-  sanitizeDiagnosticText,
 } from "./client.js";
+import { sanitizeDiagnosticText } from "./diagnostics.js";
 import { logger } from "./logger.js";
 import {
   sportybetBookBet,

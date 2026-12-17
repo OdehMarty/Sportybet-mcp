@@ -133,8 +133,18 @@ Copy `.env.example` to `.env` (optional — everything has a working default):
 | `SPORTYBET_MAX_RETRIES` | `3` | Retries for GET requests (never for booking POST) |
 | `SPORTYBET_CACHE_TTL_MS` | `90000` | Fixture cache lifetime |
 | `SPORTYBET_TZ_OFFSET_MIN` | `60` | Local timezone offset (WAT) used for date filtering |
+| `UPSTASH_REDIS_REST_URL` | *(unset)* | Optional Upstash Redis REST URL for shared cache, rate limit, and cooldown |
+| `UPSTASH_REDIS_REST_TOKEN` | *(unset)* | Optional Upstash Redis REST token; set together with the URL |
+| `SPORTYBET_SHARED_RATE_LIMIT_MAX` | `120` | Shared outbound requests permitted per rate-limit window |
+| `SPORTYBET_SHARED_RATE_LIMIT_WINDOW_SECONDS` | `60` | Shared outbound rate-limit window |
+| `SPORTYBET_EGRESS_IP_BUCKET` | `default` | Stable identifier for the outbound egress/IP group used in shared rate-limit keys |
 
 `.env` is git-ignored. No credentials are required or hard-coded.
+For Vercel, configure both Upstash variables in Project Settings → Environment
+Variables to share fixture pages, the outbound request budget, and rate-limit
+cooldowns across serverless instances. Without them, the service logs a
+warning for incomplete configuration and falls back to in-memory caching and
+per-instance pacing; cross-instance coordination is then unavailable.
 
 ## Vercel deployment (HTTP MCP)
 
