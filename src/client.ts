@@ -161,6 +161,15 @@ export class SportyBetClient {
 
         if (!res.ok) {
           const status = res.status;
+          if (status === 429) {
+            throw this.httpError(
+              status,
+              body,
+              stage,
+              responseBody,
+              this.retryAfterSeconds(res.headers.get("retry-after")),
+            );
+          }
           logger.warn({
             request: rest.method ?? "GET",
             status,
@@ -197,6 +206,16 @@ export class SportyBetClient {
             true,
             res.status,
             responseBody,
+          );
+        }
+        const upstreamMessage = this.messageFrom(body);
+        if (upstreamMessage && /rate limit/i.test(upstreamMessage)) {
+          throw this.rateLimitError(
+            upstreamMessage,
+            stage,
+            res.status,
+            responseBody,
+            this.retryAfterSeconds(res.headers.get("retry-after")),
           );
         }
         return body as T;
@@ -271,10 +290,35 @@ export class SportyBetClient {
       case 404:
         return new SportyBetError("NOT_FOUND", message ?? "SportyBet endpoint not found (HTTP 404).", "The API path may have changed; see README 'API source'.", stage, false, status, responseBody);
       case 429:
-        return new SportyBetError("RATE_LIMITED", message ?? "SportyBet rate limit reached (HTTP 429).", "SportyBet is throttling requests. Wait 10-15 minutes before retrying. Do not retry immediately; repeated attempts may extend the block.", stage, false, status, responseBody, retryAfterSeconds);
+        return this.rateLimitError(
+          message ?? "SportyBet rate limit reached (HTTP 429).",
+          stage,
+          status,
+          responseBody,
+          retryAfterSeconds,
+        );
       default:
         return new SportyBetError("SERVER_ERROR", message ?? `SportyBet returned HTTP ${status}.`, "Retry later; if it persists the upstream API may be down.", stage, true, status, responseBody);
     }
+  }
+
+  private rateLimitError(
+    message: string,
+    stage: SportyBetStage,
+    httpStatus: number,
+    responseBody: string,
+    retryAfterSeconds?: number,
+  ): SportyBetError {
+    return new SportyBetError(
+      "RATE_LIMITED",
+      message,
+      "SportyBet is throttling requests. Wait 10-15 minutes before retrying. Do not retry immediately; repeated attempts extend the block.",
+      stage,
+      false,
+      httpStatus,
+      responseBody,
+      retryAfterSeconds,
+    );
   }
 
   private messageFrom(body: unknown): string | null {
@@ -297,6 +341,14 @@ export class SportyBetClient {
       const bizCode = Number(b.bizCode);
       if (bizCode && bizCode !== 10000) {
         const msg = typeof b.message === "string" ? b.message : `bizCode ${bizCode}`;
+        if (/rate limit/i.test(msg)) {
+          return this.rateLimitError(
+            msg,
+            stage,
+            httpStatus,
+            responseBody,
+          );
+        }
         return new SportyBetError(
           "UPSTREAM",
           `SportyBet rejected the request: ${msg}`,

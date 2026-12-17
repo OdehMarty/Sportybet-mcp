@@ -22,16 +22,16 @@ function testClient() {
 type FetchCall = { url: string; init?: RequestInit };
 const calls: FetchCall[] = [];
 
-function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown }) {
+function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown; headers?: HeadersInit }) {
   calls.length = 0;
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const call = { url: String(url), init };
     calls.push(call);
-    const { status, body } = handler(call);
+    const { status, body, headers } = handler(call);
     return {
       ok: status >= 200 && status < 300,
       status,
-      headers: new Headers(),
+      headers: new Headers(headers),
       text: async () => (body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)),
     } as unknown as Response;
   }) as typeof fetch;
@@ -45,20 +45,39 @@ test("successful fixture fetch normalizes and caches-free returns data", async (
   assert.ok(calls.some((c) => c.url.includes("pcUpcomingEvents")));
 });
 
-test("HTTP 429 retries then succeeds", async () => {
-  let count = 0;
-  mockFetch((c) => {
-    if (c.url.includes("pcUpcomingEvents")) {
-      count++;
-      if (count === 1) return { status: 429, body: { message: "slow down" } };
-      return { status: 200, body: fixtureFile("fixtures.json") };
-    }
-    return { status: 200, body: {} };
-  });
+test("HTTP 429 maps to RATE_LIMITED with stage and Retry-After and is not retried", async () => {
+  mockFetch(() => ({ status: 429, body: { message: "slow down" }, headers: { "Retry-After": "75" } }));
   const client = testClient();
-  const fixtures = await client.getFixtures();
-  assert.ok(fixtures.length > 0);
-  assert.ok(count >= 2, "expected at least one retry");
+  await assert.rejects(() => client.getFixtures({ stage: "validate_fetch" }), (err: SportyBetError) => {
+    assert.equal(err.code, "RATE_LIMITED");
+    assert.equal(err.stage, "validate_fetch");
+    assert.equal(err.httpStatus, 429);
+    assert.equal(err.retryAfterSeconds, 75);
+    assert.match(err.action, /Wait 10-15 minutes/);
+    return true;
+  });
+  assert.equal(calls.length, 1);
+});
+
+test("application-level rate limit message maps to RATE_LIMITED without retry", async () => {
+  mockFetch(() => ({
+    status: 200,
+    body: { bizCode: 5001, message: "rAtE LiMiT exceeded; try later" },
+    headers: { "Retry-After": "120" },
+  }));
+  const client = testClient();
+  await assert.rejects(() => client.getFixtures({ stage: "validate_fetch" }), (err: SportyBetError) => {
+    assert.equal(err.code, "RATE_LIMITED");
+    assert.equal(err.stage, "validate_fetch");
+    assert.equal(err.httpStatus, 200);
+    assert.equal(err.retryAfterSeconds, 120);
+    assert.equal(err.upstreamResponseBody, JSON.stringify({
+      bizCode: 5001,
+      message: "rAtE LiMiT exceeded; try later",
+    }));
+    return true;
+  });
+  assert.equal(calls.length, 1);
 });
 
 test("persistent HTTP 500 maps to SERVER_ERROR with useful message", async () => {
