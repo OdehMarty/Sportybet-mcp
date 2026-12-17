@@ -53,6 +53,7 @@ export interface FixturesRequest {
   pageSize?: number;
   maxPages?: number;
   stage?: SportyBetStage;
+  eventIds?: string[];
 }
 
 const SPORT_ID = "sr:sport:1";
@@ -390,6 +391,7 @@ export class SportyBetClient {
     const timelineHours = Math.max(12, Math.min(req.timelineHours ?? DEFAULT_TIMELINE_HOURS, 720));
     const pageSize = Math.min(Math.max(req.pageSize ?? MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE);
     const maxPages = Math.min(req.maxPages ?? MAX_PAGES, 20);
+    const requiredEventIds = req.eventIds ? new Set(req.eventIds) : undefined;
     const all: SportyBetFixture[] = [];
 
     for (let page = 1; page <= maxPages; page++) {
@@ -416,6 +418,10 @@ export class SportyBetClient {
         this.cacheSet(key, fixtures);
       }
       all.push(...fixtures);
+      if (requiredEventIds) {
+        for (const fixture of fixtures) requiredEventIds.delete(fixture.eventId);
+        if (requiredEventIds.size === 0) break;
+      }
       if (fixtures.length === 0 || fixtures.length < pageSize) break;
     }
     return all;

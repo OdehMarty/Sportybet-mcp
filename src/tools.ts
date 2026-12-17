@@ -249,6 +249,7 @@ export async function sportybetBookBet(
     marketIds,
     maxPages: 20,
     stage: "validate_fetch",
+    eventIds: selections.map((selection) => selection.eventId),
   });
 
   const validation = validateSelections(selections, fixtures);

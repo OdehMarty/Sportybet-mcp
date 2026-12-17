@@ -45,6 +45,23 @@ test("successful fixture fetch normalizes and caches-free returns data", async (
   assert.ok(calls.some((c) => c.url.includes("pcUpcomingEvents")));
 });
 
+test("event-targeted fixture fetch stops once requested events are found", async () => {
+  const events = Array.from({ length: 100 }, (_, index) => ({
+    eventId: `sr:match:${index}`,
+    estimateStartTime: Date.now() + 60_000,
+  }));
+  mockFetch(() => ({
+    status: 200,
+    body: { bizCode: 10000, data: { tournaments: [{ events }] } },
+  }));
+  const fixtures = await testClient().getFixtures({
+    eventIds: ["sr:match:0", "sr:match:99"],
+    maxPages: 20,
+  });
+  assert.equal(fixtures.length, 100);
+  assert.equal(calls.length, 1, "should stop after the page containing every requested event");
+});
+
 test("HTTP 429 maps to RATE_LIMITED with stage and Retry-After and is not retried", async () => {
   mockFetch(() => ({ status: 429, body: { message: "slow down" }, headers: { "Retry-After": "75" } }));
   const client = testClient();
