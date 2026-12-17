@@ -2,13 +2,29 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { flattenFixtures, fixtureToOdds, normalizeBooking, normalizeFixture, normalizeMarket } from "../src/normalizers.js";
-import type { RawBookingData, RawEvent, RawMarket, RawTournament } from "../src/rawTypes.js";
+import {
+  flattenFixtures,
+  fixtureToOdds,
+  normalizeBooking,
+  normalizeFixture,
+  normalizeMarket,
+} from "../src/normalizers.js";
+import type {
+  RawBookingData,
+  RawEvent,
+  RawMarket,
+  RawTournament,
+} from "../src/rawTypes.js";
 
-const fixtureFile = (name: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"));
+const fixtureFile = (name: string) =>
+  JSON.parse(
+    readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"),
+  );
 
 test("normalizeFixture produces clean, typed fields", () => {
-  const raw = fixtureFile("fixtures.json") as { data: { tournaments: RawTournament[] } };
+  const raw = fixtureFile("fixtures.json") as {
+    data: { tournaments: RawTournament[] };
+  };
   const fixtures = flattenFixtures(raw.data.tournaments);
   assert.ok(fixtures.length > 0);
   const f = fixtures[0]!;
@@ -24,7 +40,8 @@ test("normalizeFixture produces clean, typed fields", () => {
 });
 
 test("normalizeMarket converts string odds to numbers and keeps specifier", () => {
-  const rawEvent = fixtureFile("fixtures.json").data.tournaments[0].events[0] as RawEvent;
+  const rawEvent = fixtureFile("fixtures.json").data.tournaments[0]
+    .events[0] as RawEvent;
   const rawMarket = rawEvent.markets![0]! as RawMarket;
   const market = normalizeMarket(rawMarket, rawEvent.eventId!);
   assert.equal(market.marketId, "1");
@@ -38,7 +55,9 @@ test("normalizeMarket converts string odds to numbers and keeps specifier", () =
 });
 
 test("fixtureToOdds emits timestamped, normalized odds lines", () => {
-  const raw = fixtureFile("fixtures.json") as { data: { tournaments: RawTournament[] } };
+  const raw = fixtureFile("fixtures.json") as {
+    data: { tournaments: RawTournament[] };
+  };
   const fixture = flattenFixtures(raw.data.tournaments)[0]!;
   const odds = fixtureToOdds(fixture);
   assert.ok(odds.length > 0);
@@ -55,7 +74,7 @@ test("normalizeBooking parses shareCode, deadline and legs", () => {
   const booking = normalizeBooking(raw.data!);
   assert.match(booking.shareCode, /^[A-Z0-9]+$/);
   assert.ok(booking.shareURL.includes("shareCode="));
-  assert.ok(booking.deadlineMs! > Date.now() - 1e9);
+  assert.equal(booking.deadlineMs, Number(raw.data!.deadline));
   assert.ok(booking.expiresAt);
   assert.ok(booking.legs.length >= 1);
   const leg = booking.legs[0]!;

@@ -1,9 +1,15 @@
-const SENSITIVE_KEY_RE = /(authorization|cookie|token|secret|password|api.?key|otp|pin|share.?code|booking.?code)/i;
+const SENSITIVE_KEY_RE =
+  /(authorization|cookie|token|secret|password|api.?key|otp|pin|share.?code|booking.?code)/i;
 const SENSITIVE_VALUE_RE =
-  /(authorization|cookie|token|secret|password|api.?key|otp|pin)\s*[:=]\s*[^,\s;]+/gi;
+  /\b(authorization|set-cookie|cookie|token|secret|password|api.?key|otp|pin)\b\s*(?::|=|\s)\s*(?:bearer\s+)?[^,\s;]+/gi;
+const BEARER_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 
-export function sanitizeDiagnosticText(value: string | undefined): string | undefined {
-  return value?.replace(SENSITIVE_VALUE_RE, "$1=[REDACTED]");
+export function sanitizeDiagnosticText(
+  value: string | undefined,
+): string | undefined {
+  return value
+    ?.replace(SENSITIVE_VALUE_RE, "$1=[REDACTED]")
+    .replace(BEARER_VALUE_RE, "Bearer [REDACTED]");
 }
 
 export function safeResponseBody(text: string): string {
@@ -22,7 +28,9 @@ export function safeResponseBody(text: string): string {
     };
     safeText = JSON.stringify(redact(parsed));
   } catch {
-    safeText = text.replace(SENSITIVE_VALUE_RE, "$1=[REDACTED]");
+    safeText = text
+      .replace(SENSITIVE_VALUE_RE, "$1=[REDACTED]")
+      .replace(BEARER_VALUE_RE, "Bearer [REDACTED]");
   }
   return safeText.slice(0, 500);
 }

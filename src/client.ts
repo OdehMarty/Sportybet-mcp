@@ -10,8 +10,8 @@
  *  - Only creates shareable booking codes via POST /orders/share, which is an
  *    anonymous, non-staking operation. This class has NO code path that
  *    places, submits, or stakes a wager.
- *  - Polite rate limiting (min interval + concurrency cap), exponential
- *    backoff for GET retries, request timeouts, short TTL caching.
+ *  - Polite rate limiting (shared window + local concurrency cap), bounded
+ *    exponential backoff for fixture fetches, request timeouts, short TTL caching.
  *  - Never auto-retries the booking POST.
  */
 import { loadConfig, type AppConfig } from "./config.js";
@@ -19,12 +19,13 @@ import { logger } from "./logger.js";
 import { safeResponseBody } from "./diagnostics.js";
 import { flattenFixtures, normalizeBooking } from "./normalizers.js";
 import type { RawBookingResponse, RawUpcomingResponse } from "./rawTypes.js";
-import type { SportyBetBooking, SportyBetFixture, SportyBetSelection } from "./types.js";
+import type {
+  SportyBetBooking,
+  SportyBetFixture,
+  SportyBetSelection,
+} from "./types.js";
 import { DEFAULT_MARKET_IDS } from "./marketCatalogue.js";
-import {
-  createSharedStore,
-  type SharedStore,
-} from "./sharedStore.js";
+import { createSharedStore, type SharedStore } from "./sharedStore.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -65,14 +66,21 @@ const SPORT_ID = "sr:sport:1";
 const MAX_PAGE_SIZE = 100;
 const MAX_PAGES = 5;
 const DEFAULT_TIMELINE_HOURS = 720;
+const MAX_FETCH_RETRY_ATTEMPTS = 3;
+const MAX_FETCH_RETRY_BUDGET_MS = 22_000;
+const MAX_BOOKING_BUDGET_MS = 26_000;
 const inFlightFixturePages = new Map<string, Promise<SportyBetFixture[]>>();
 
 export class SportyBetClient {
   private lastRequestAt = 0;
   private inflight = 0;
-  private readonly cache = new Map<string, { at: number; fixtures: SportyBetFixture[] }>();
+  private readonly cache = new Map<
+    string,
+    { at: number; fixtures: SportyBetFixture[] }
+  >();
   private storeOperational = true;
   private memoryCooldownUntil = 0;
+  private bookingDeadline: number | null = null;
 
   constructor(
     private readonly cfg: AppConfig = loadConfig(),
@@ -81,6 +89,19 @@ export class SportyBetClient {
 
   private get baseUrl(): string {
     return `${this.cfg.apiBaseUrl}/api/${this.cfg.region}`;
+  }
+
+  async withBookingDeadline<T>(operation: () => Promise<T>): Promise<T> {
+    const previousDeadline = this.bookingDeadline;
+    this.bookingDeadline = Math.min(
+      previousDeadline ?? Number.POSITIVE_INFINITY,
+      Date.now() + MAX_BOOKING_BUDGET_MS,
+    );
+    try {
+      return await operation();
+    } finally {
+      this.bookingDeadline = previousDeadline;
+    }
   }
 
   private headers(): Record<string, string> {
@@ -99,7 +120,8 @@ export class SportyBetClient {
   /** Token-bucket style pacing: min interval between requests + concurrency cap. */
   private async acquireSlot(stage: SportyBetStage): Promise<void> {
     for (;;) {
-      const wait = this.lastRequestAt + this.cfg.minRequestIntervalMs - Date.now();
+      const wait =
+        this.lastRequestAt + this.cfg.minRequestIntervalMs - Date.now();
       if (this.inflight < this.cfg.maxConcurrentRequests && wait <= 0) {
         this.lastRequestAt = Date.now();
         this.inflight++;
@@ -155,7 +177,10 @@ export class SportyBetClient {
     let until = this.memoryCooldownUntil;
     if (this.sharedStore && this.storeOperational) {
       try {
-        until = Math.max(until, (await this.sharedStore.getCooldown(this.cooldownKey)) ?? 0);
+        until = Math.max(
+          until,
+          (await this.sharedStore.getCooldown(this.cooldownKey)) ?? 0,
+        );
       } catch {
         this.disableSharedStore("cooldown lookup");
       }
@@ -197,19 +222,59 @@ export class SportyBetClient {
   ): Promise<T> {
     const { retry = true, ...rest } = init;
     const url = `${this.baseUrl}${path}`;
-    const timeoutMs = this.cfg.timeoutMs;
+    const configuredTimeoutMs = this.cfg.timeoutMs;
+    const canRetryStage =
+      stage === "fixtures_fetch" ||
+      stage === "markets_fetch" ||
+      stage === "odds_fetch" ||
+      stage === "validate_fetch";
+    const retryAllowed = retry && canRetryStage;
     let attempts = 0;
-    const maxAttempts = retry ? Math.max(1, this.cfg.maxRetries + 1) : 1;
+    const maxAttempts = retryAllowed
+      ? Math.min(MAX_FETCH_RETRY_ATTEMPTS, Math.max(1, this.cfg.maxRetries + 1))
+      : 1;
+    const requestDeadline =
+      Date.now() +
+      (retryAllowed ? MAX_FETCH_RETRY_BUDGET_MS : configuredTimeoutMs);
+    const deadline = Math.min(
+      requestDeadline,
+      this.bookingDeadline ?? Number.POSITIVE_INFINITY,
+    );
 
     for (;;) {
       attempts++;
+      const remainingBudgetMs = deadline - Date.now();
+      if (remainingBudgetMs <= 0) {
+        throw new SportyBetError(
+          "TIMEOUT",
+          "SportyBet fixture request exceeded the retry time budget.",
+          "Wait before retrying; the upstream request budget was exhausted.",
+          stage,
+          true,
+        );
+      }
       await this.assertNotCoolingDown(stage);
       await this.acquireSlot(stage);
+      const timeoutMs = Math.min(configuredTimeoutMs, deadline - Date.now());
+      if (timeoutMs <= 0) {
+        this.releaseSlot();
+        throw new SportyBetError(
+          "TIMEOUT",
+          "SportyBet fixture request exceeded the retry time budget.",
+          "Wait before retrying; the upstream request budget was exhausted.",
+          stage,
+          true,
+        );
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const started = Date.now();
       try {
-        const res = await fetch(url, { ...rest, headers: this.headers(), signal: controller.signal });
+        const res = await fetch(url, {
+          ...rest,
+          headers: this.headers(),
+          signal: controller.signal,
+        });
         const text = await res.text();
         const responseBody = safeResponseBody(text);
         const latencyMs = Date.now() - started;
@@ -223,14 +288,27 @@ export class SportyBetClient {
 
         if (!res.ok) {
           const status = res.status;
-          if (status === 429) {
-            const error = this.httpError(
-              status,
-              body,
-              stage,
-              responseBody,
-              this.retryAfterSeconds(res.headers.get("retry-after")),
-            );
+          const retryAfterSeconds = this.retryAfterSeconds(
+            res.headers.get("retry-after"),
+          );
+          const message = this.messageFrom(body);
+          if (status === 429 || (message && /rate limit/i.test(message))) {
+            const error =
+              status === 429
+                ? this.httpError(
+                    status,
+                    body,
+                    stage,
+                    responseBody,
+                    retryAfterSeconds,
+                  )
+                : this.rateLimitError(
+                    message ?? "SportyBet rate limit reached.",
+                    stage,
+                    status,
+                    responseBody,
+                    retryAfterSeconds,
+                  );
             await this.recordRateLimit(error);
             throw error;
           }
@@ -250,11 +328,15 @@ export class SportyBetClient {
             body,
             stage,
             responseBody,
-            this.retryAfterSeconds(res.headers.get("retry-after")),
+            retryAfterSeconds,
           );
         }
 
-        logger.debug({ request: rest.method ?? "GET", status: res.status, latencyMs });
+        logger.debug({
+          request: rest.method ?? "GET",
+          status: res.status,
+          latencyMs,
+        });
         if (body === null) {
           const errMsg = `SportyBet returned an empty or unparseable response (HTTP ${res.status}).`;
           if (retry && attempts < maxAttempts) {
@@ -290,7 +372,11 @@ export class SportyBetClient {
         if (err instanceof SportyBetError) throw err;
         if (err instanceof Error && err.name === "AbortError") {
           if (attempts < maxAttempts) {
-            logger.warn({ message: `request timed out after ${timeoutMs}ms`, retry: true, latencyMs });
+            logger.warn({
+              message: `request timed out after ${timeoutMs}ms`,
+              retry: true,
+              latencyMs,
+            });
             await this.backoff(attempts, 0);
             continue;
           }
@@ -304,7 +390,11 @@ export class SportyBetClient {
         }
         const networkError = err instanceof Error ? err.message : String(err);
         if (attempts < maxAttempts) {
-          logger.warn({ message: `network error: ${networkError}`, retry: true, latencyMs });
+          logger.warn({
+            message: `network error: ${networkError}`,
+            retry: true,
+            latencyMs,
+          });
           await this.backoff(attempts, 0);
           continue;
         }
@@ -326,7 +416,9 @@ export class SportyBetClient {
     const base = 500 * 2 ** (attempt - 1);
     const jitter = Math.floor(Math.random() * 200);
     const wait = status === 429 ? base * 2 : base;
-    logger.debug({ message: `backing off ${wait + jitter}ms (attempt ${attempt})` });
+    logger.debug({
+      message: `backing off ${wait + jitter}ms (attempt ${attempt})`,
+    });
     await sleep(wait + jitter);
   }
 
@@ -335,7 +427,9 @@ export class SportyBetClient {
     const seconds = Number(value);
     if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
     const date = Date.parse(value);
-    return Number.isFinite(date) ? Math.max(0, Math.ceil((date - Date.now()) / 1000)) : undefined;
+    return Number.isFinite(date)
+      ? Math.max(0, Math.ceil((date - Date.now()) / 1000))
+      : undefined;
   }
 
   private httpError(
@@ -348,13 +442,45 @@ export class SportyBetClient {
     const message = this.messageFrom(body);
     switch (status) {
       case 400:
-        return new SportyBetError("BAD_REQUEST", message ?? "SportyBet rejected the request (HTTP 400).", "Check the request parameters and retry.", stage, false, status, responseBody);
+        return new SportyBetError(
+          "BAD_REQUEST",
+          message ?? "SportyBet rejected the request (HTTP 400).",
+          "Check the request parameters and retry.",
+          stage,
+          false,
+          status,
+          responseBody,
+        );
       case 401:
-        return new SportyBetError("UNAUTHORIZED", message ?? "SportyBet requires authentication (HTTP 401).", "No credentials are configured for this server; check whether the endpoint now requires a key.", stage, false, status, responseBody);
+        return new SportyBetError(
+          "UNAUTHORIZED",
+          message ?? "SportyBet requires authentication (HTTP 401).",
+          "No credentials are configured for this server; check whether the endpoint now requires a key.",
+          stage,
+          false,
+          status,
+          responseBody,
+        );
       case 403:
-        return new SportyBetError("FORBIDDEN", message ?? "SportyBet refused the request (HTTP 403).", "The endpoint may have changed or the region is blocked.", stage, false, status, responseBody);
+        return new SportyBetError(
+          "FORBIDDEN",
+          message ?? "SportyBet refused the request (HTTP 403).",
+          "The endpoint may have changed or the region is blocked.",
+          stage,
+          false,
+          status,
+          responseBody,
+        );
       case 404:
-        return new SportyBetError("NOT_FOUND", message ?? "SportyBet endpoint not found (HTTP 404).", "The API path may have changed; see README 'API source'.", stage, false, status, responseBody);
+        return new SportyBetError(
+          "NOT_FOUND",
+          message ?? "SportyBet endpoint not found (HTTP 404).",
+          "The API path may have changed; see README 'API source'.",
+          stage,
+          false,
+          status,
+          responseBody,
+        );
       case 429:
         return this.rateLimitError(
           message ?? "SportyBet rate limit reached (HTTP 429).",
@@ -364,7 +490,15 @@ export class SportyBetClient {
           retryAfterSeconds,
         );
       default:
-        return new SportyBetError("SERVER_ERROR", message ?? `SportyBet returned HTTP ${status}.`, "Retry later; if it persists the upstream API may be down.", stage, true, status, responseBody);
+        return new SportyBetError(
+          "SERVER_ERROR",
+          message ?? `SportyBet returned HTTP ${status}.`,
+          "Retry later; if it persists the upstream API may be down.",
+          stage,
+          true,
+          status,
+          responseBody,
+        );
     }
   }
 
@@ -407,14 +541,10 @@ export class SportyBetClient {
       const b = body as Record<string, unknown>;
       const bizCode = Number(b.bizCode);
       if (bizCode && bizCode !== 10000) {
-        const msg = typeof b.message === "string" ? b.message : `bizCode ${bizCode}`;
+        const msg =
+          typeof b.message === "string" ? b.message : `bizCode ${bizCode}`;
         if (/rate limit/i.test(msg)) {
-          return this.rateLimitError(
-            msg,
-            stage,
-            httpStatus,
-            responseBody,
-          );
+          return this.rateLimitError(msg, stage, httpStatus, responseBody);
         }
         return new SportyBetError(
           "UPSTREAM",
@@ -445,7 +575,11 @@ export class SportyBetClient {
     if (hit && Date.now() - hit.at <= this.cfg.cacheTtlMs) return hit.fixtures;
     if (hit) this.cache.delete(key);
 
-    if (this.cfg.cacheTtlMs <= 0 || !this.sharedStore || !this.storeOperational) {
+    if (
+      this.cfg.cacheTtlMs <= 0 ||
+      !this.sharedStore ||
+      !this.storeOperational
+    ) {
       return null;
     }
     try {
@@ -458,9 +592,13 @@ export class SportyBetClient {
     }
   }
 
-  private async cacheSet(key: string, fixtures: SportyBetFixture[]): Promise<void> {
+  private async cacheSet(
+    key: string,
+    fixtures: SportyBetFixture[],
+  ): Promise<void> {
     this.cache.set(key, { at: Date.now(), fixtures });
-    if (this.cfg.cacheTtlMs <= 0 || !this.sharedStore || !this.storeOperational) return;
+    if (this.cfg.cacheTtlMs <= 0 || !this.sharedStore || !this.storeOperational)
+      return;
     try {
       await this.sharedStore.setFixturePage(
         key,
@@ -522,9 +660,17 @@ export class SportyBetClient {
    * timelineHours controls how far ahead the catalogue reaches (hours).
    */
   async getFixtures(req: FixturesRequest = {}): Promise<SportyBetFixture[]> {
-    const marketIds = req.marketIds?.length ? [...new Set(req.marketIds)] : DEFAULT_MARKET_IDS;
-    const timelineHours = Math.max(12, Math.min(req.timelineHours ?? DEFAULT_TIMELINE_HOURS, 720));
-    const pageSize = Math.min(Math.max(req.pageSize ?? MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+    const marketIds = req.marketIds?.length
+      ? [...new Set(req.marketIds)]
+      : DEFAULT_MARKET_IDS;
+    const timelineHours = Math.max(
+      12,
+      Math.min(req.timelineHours ?? DEFAULT_TIMELINE_HOURS, 720),
+    );
+    const pageSize = Math.min(
+      Math.max(req.pageSize ?? MAX_PAGE_SIZE, 1),
+      MAX_PAGE_SIZE,
+    );
     const maxPages = Math.min(req.maxPages ?? MAX_PAGES, 20);
     const requiredEventIds = req.eventIds ? new Set(req.eventIds) : undefined;
     const all: SportyBetFixture[] = [];
@@ -540,7 +686,8 @@ export class SportyBetClient {
       );
       all.push(...fixtures);
       if (requiredEventIds) {
-        for (const fixture of fixtures) requiredEventIds.delete(fixture.eventId);
+        for (const fixture of fixtures)
+          requiredEventIds.delete(fixture.eventId);
         if (requiredEventIds.size === 0) break;
       }
       if (fixtures.length === 0 || fixtures.length < pageSize) break;
@@ -563,9 +710,16 @@ export class SportyBetClient {
    * This is an anonymous, NON-STAKING operation: it returns a share code but
    * does not place, submit, or stake any wager. POST is never auto-retried.
    */
-  async createBooking(selections: SportyBetSelection[]): Promise<SportyBetBooking> {
+  async createBooking(
+    selections: SportyBetSelection[],
+  ): Promise<SportyBetBooking> {
     if (!selections.length) {
-      throw new SportyBetError("EMPTY_SELECTION", "No selections provided.", "Provide at least one selection.", "booking_post");
+      throw new SportyBetError(
+        "EMPTY_SELECTION",
+        "No selections provided.",
+        "Provide at least one selection.",
+        "booking_post",
+      );
     }
     const payload = {
       selections: selections.map((s) => ({
@@ -601,13 +755,26 @@ export class SportyBetClient {
   async getBooking(code: string): Promise<SportyBetBooking> {
     const clean = code.trim().toUpperCase();
     if (!/^[A-Z0-9]{4,12}$/.test(clean)) {
-      throw new SportyBetError("INVALID_BOOKING_CODE", `"${code}" does not look like a SportyBet booking code.`, "Booking codes are 4-12 uppercase letters/digits.", "booking_status_fetch");
+      throw new SportyBetError(
+        "INVALID_BOOKING_CODE",
+        `"${code}" does not look like a SportyBet booking code.`,
+        "Booking codes are 4-12 uppercase letters/digits.",
+        "booking_status_fetch",
+      );
     }
-    const raw = await this.request<RawBookingResponse>(`/orders/share/${encodeURIComponent(clean)}`, "booking_status_fetch");
+    const raw = await this.request<RawBookingResponse>(
+      `/orders/share/${encodeURIComponent(clean)}`,
+      "booking_status_fetch",
+    );
     const bizError = this.bizError(raw, "booking_status_fetch");
     if (bizError) throw bizError;
     if (!raw.data?.shareCode) {
-      throw new SportyBetError("BOOKING_NOT_FOUND", `Booking code ${clean} was not found or has expired.`, "Re-create the booking code or check the code spelling.", "booking_status_fetch");
+      throw new SportyBetError(
+        "BOOKING_NOT_FOUND",
+        `Booking code ${clean} was not found or has expired.`,
+        "Re-create the booking code or check the code spelling.",
+        "booking_status_fetch",
+      );
     }
     return normalizeBooking(raw.data);
   }

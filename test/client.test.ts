@@ -6,8 +6,12 @@ import { SportyBetClient, SportyBetError } from "../src/client.js";
 import { loadConfig } from "../src/config.js";
 import type { SharedStore, SharedRateLimitResult } from "../src/sharedStore.js";
 import type { SportyBetFixture } from "../src/types.js";
+import { sportybetBookBet } from "../src/tools.js";
 
-const fixtureFile = (name: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"));
+const fixtureFile = (name: string) =>
+  JSON.parse(
+    readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"),
+  );
 
 function testClient() {
   return new SportyBetClient(
@@ -56,9 +60,18 @@ class TestSharedStore implements SharedStore {
   }
 }
 
-function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown; headers?: HeadersInit }) {
+function mockFetch(
+  handler: (call: FetchCall) => {
+    status: number;
+    body: unknown;
+    headers?: HeadersInit;
+  },
+) {
   calls.length = 0;
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = (async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
     const call = { url: String(url), init };
     calls.push(call);
     const { status, body, headers } = handler(call);
@@ -66,7 +79,12 @@ function mockFetch(handler: (call: FetchCall) => { status: number; body: unknown
       ok: status >= 200 && status < 300,
       status,
       headers: new Headers(headers),
-      text: async () => (body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)),
+      text: async () =>
+        body === undefined
+          ? ""
+          : typeof body === "string"
+            ? body
+            : JSON.stringify(body),
     } as unknown as Response;
   }) as typeof fetch;
 }
@@ -76,7 +94,12 @@ test("successful fixture fetch normalizes and caches-free returns data", async (
   const client = testClient();
   const fixtures = await client.getFixtures();
   assert.ok(fixtures.length > 0);
-  assert.ok(calls.some((c) => c.url.includes("pcUpcomingEvents")));
+  const call = calls.find((c) => c.url.includes("pcUpcomingEvents"));
+  assert.ok(call);
+  const headers = call.init?.headers as Record<string, string>;
+  assert.equal(headers["User-Agent"], "SportyBet-MCP/1.0.0");
+  assert.equal(headers.Origin, "https://www.sportybet.com");
+  assert.equal(headers.Referer, "https://www.sportybet.com/");
 });
 
 test("event-targeted fixture fetch stops once requested events are found", async () => {
@@ -93,7 +116,11 @@ test("event-targeted fixture fetch stops once requested events are found", async
     maxPages: 20,
   });
   assert.equal(fixtures.length, 100);
-  assert.equal(calls.length, 1, "should stop after the page containing every requested event");
+  assert.equal(
+    calls.length,
+    1,
+    "should stop after the page containing every requested event",
+  );
 });
 
 test("shared fixture cache serves a second client without another upstream request", async () => {
@@ -107,7 +134,11 @@ test("shared fixture cache serves a second client without another upstream reque
   const second = await new SportyBetClient(config, store).getFixtures();
   assert.ok(first.length > 0);
   assert.deepEqual(second, first);
-  assert.equal(calls.length, 1, "second client should read the shared page cache");
+  assert.equal(
+    calls.length,
+    1,
+    "second client should read the shared page cache",
+  );
 });
 
 test("in-flight fixture requests share one upstream fetch", async () => {
@@ -128,13 +159,19 @@ test("shared cooldown short-circuits subsequent upstream requests", async () => 
   }));
   const store = new TestSharedStore();
   const config = loadConfig({ SPORTYBET_MIN_INTERVAL_MS: "0" });
-  await assert.rejects(() => new SportyBetClient(config, store).getFixtures(), (err: SportyBetError) => err.code === "RATE_LIMITED");
-  await assert.rejects(() => new SportyBetClient(config, store).getFixtures(), (err: SportyBetError) => {
-    assert.equal(err.code, "RATE_LIMITED");
-    assert.match(err.message, /cooldown is active/i);
-    assert.ok((err.retryAfterSeconds ?? 0) > 0);
-    return true;
-  });
+  await assert.rejects(
+    () => new SportyBetClient(config, store).getFixtures(),
+    (err: SportyBetError) => err.code === "RATE_LIMITED",
+  );
+  await assert.rejects(
+    () => new SportyBetClient(config, store).getFixtures(),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.match(err.message, /cooldown is active/i);
+      assert.ok((err.retryAfterSeconds ?? 0) > 0);
+      return true;
+    },
+  );
   assert.equal(calls.length, 1, "cooldown must prevent another outbound fetch");
   assert.ok(store.cooldowns.size > 0);
 });
@@ -159,26 +196,36 @@ test("shared rate limiter rejects before making an upstream request", async () =
     loadConfig({ SPORTYBET_MIN_INTERVAL_MS: "0" }),
     store,
   );
-  await assert.rejects(() => client.getFixtures(), (err: SportyBetError) => {
-    assert.equal(err.code, "RATE_LIMITED");
-    assert.equal(err.retryAfterSeconds, 30);
-    assert.match(err.action, /shared request window/);
-    return true;
-  });
+  await assert.rejects(
+    () => client.getFixtures(),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.equal(err.retryAfterSeconds, 30);
+      assert.match(err.action, /shared request window/);
+      return true;
+    },
+  );
   assert.equal(calls.length, 0);
 });
 
 test("HTTP 429 maps to RATE_LIMITED with stage and Retry-After and is not retried", async () => {
-  mockFetch(() => ({ status: 429, body: { message: "slow down" }, headers: { "Retry-After": "75" } }));
+  mockFetch(() => ({
+    status: 429,
+    body: { message: "slow down" },
+    headers: { "Retry-After": "75" },
+  }));
   const client = testClient();
-  await assert.rejects(() => client.getFixtures({ stage: "validate_fetch" }), (err: SportyBetError) => {
-    assert.equal(err.code, "RATE_LIMITED");
-    assert.equal(err.stage, "validate_fetch");
-    assert.equal(err.httpStatus, 429);
-    assert.equal(err.retryAfterSeconds, 75);
-    assert.match(err.action, /Wait 10-15 minutes/);
-    return true;
-  });
+  await assert.rejects(
+    () => client.getFixtures({ stage: "validate_fetch" }),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.equal(err.stage, "validate_fetch");
+      assert.equal(err.httpStatus, 429);
+      assert.equal(err.retryAfterSeconds, 75);
+      assert.match(err.action, /Wait 10-15 minutes/);
+      return true;
+    },
+  );
   assert.equal(calls.length, 1);
 });
 
@@ -189,17 +236,78 @@ test("application-level rate limit message maps to RATE_LIMITED without retry", 
     headers: { "Retry-After": "120" },
   }));
   const client = testClient();
-  await assert.rejects(() => client.getFixtures({ stage: "validate_fetch" }), (err: SportyBetError) => {
-    assert.equal(err.code, "RATE_LIMITED");
-    assert.equal(err.stage, "validate_fetch");
-    assert.equal(err.httpStatus, 200);
-    assert.equal(err.retryAfterSeconds, 120);
-    assert.equal(err.upstreamResponseBody, JSON.stringify({
+  await assert.rejects(
+    () => client.getFixtures({ stage: "validate_fetch" }),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.equal(err.stage, "validate_fetch");
+      assert.equal(err.httpStatus, 200);
+      assert.equal(err.retryAfterSeconds, 120);
+      assert.equal(
+        err.upstreamResponseBody,
+        JSON.stringify({
+          bizCode: 5001,
+          message: "rAtE LiMiT exceeded; try later",
+        }),
+      );
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1);
+});
+
+test("booking with the reported selections reports a staged rate limit", async () => {
+  mockFetch(() => ({
+    status: 200,
+    body: {
       bizCode: 5001,
-      message: "rAtE LiMiT exceeded; try later",
-    }));
-    return true;
-  });
+      message:
+        "Rate limit exceeded. Please try again later. Constantly refreshing will result in a longer timeout.",
+    },
+  }));
+  const selections = [
+    { eventId: "sr:match:77140682", marketId: "1", outcomeId: "3", odds: 1.03, specifier: null },
+    { eventId: "sr:match:77106898", marketId: "1", outcomeId: "1", odds: 1.1, specifier: null },
+    { eventId: "sr:match:74173386", marketId: "1", outcomeId: "1", odds: 1.06, specifier: null },
+    { eventId: "sr:match:74173388", marketId: "1", outcomeId: "1", odds: 1.21, specifier: null },
+    { eventId: "sr:match:74173416", marketId: "1", outcomeId: "1", odds: 1.24, specifier: null },
+  ];
+  const client = testClient();
+  await assert.rejects(
+    () =>
+      client.withBookingDeadline(() =>
+        sportybetBookBet(client, { selections }),
+      ),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.equal(err.stage, "validate_fetch");
+      assert.equal(err.httpStatus, 200);
+      assert.equal(
+        err.message,
+        "Rate limit exceeded. Please try again later. Constantly refreshing will result in a longer timeout.",
+      );
+      assert.match(err.action, /Wait 10-15 minutes/);
+      assert.match(err.upstreamResponseBody ?? "", /Rate limit exceeded/);
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1, "validation rate limit must not trigger booking POST");
+});
+
+test("HTTP error with a rate-limit message maps without retry", async () => {
+  mockFetch(() => ({
+    status: 503,
+    body: { message: "Rate limit exceeded" },
+  }));
+  const client = testClient();
+  await assert.rejects(
+    () => client.getFixtures(),
+    (err: SportyBetError) => {
+      assert.equal(err.code, "RATE_LIMITED");
+      assert.equal(err.httpStatus, 503);
+      return true;
+    },
+  );
   assert.equal(calls.length, 1);
 });
 
@@ -217,6 +325,21 @@ test("persistent HTTP 500 maps to SERVER_ERROR with useful message", async () =>
   );
 });
 
+test("fixture fetch retries are capped at two retries", async () => {
+  mockFetch(() => ({ status: 500, body: { message: "upstream exploded" } }));
+  const client = new SportyBetClient(
+    loadConfig({
+      SPORTYBET_MIN_INTERVAL_MS: "0",
+      SPORTYBET_MAX_RETRIES: "8",
+    }),
+  );
+  await assert.rejects(
+    () => client.getFixtures(),
+    (err: SportyBetError) => err.code === "SERVER_ERROR",
+  );
+  assert.equal(calls.length, 3, "one initial attempt plus at most two retries");
+});
+
 test("HTTP 400 maps to BAD_REQUEST", async () => {
   mockFetch(() => ({ status: 400, body: { message: "bad params" } }));
   const client = testClient();
@@ -227,19 +350,31 @@ test("HTTP 400 maps to BAD_REQUEST", async () => {
 });
 
 test("HTTP 401 / 403 / 404 map to dedicated codes", async () => {
-  for (const [status, code] of [[401, "UNAUTHORIZED"], [403, "FORBIDDEN"], [404, "NOT_FOUND"]] as const) {
+  for (const [status, code] of [
+    [401, "UNAUTHORIZED"],
+    [403, "FORBIDDEN"],
+    [404, "NOT_FOUND"],
+  ] as const) {
     mockFetch(() => ({ status, body: {} }));
     const client = testClient();
-    await assert.rejects(() => client.getFixtures(), (err: SportyBetError) => err.code === code);
+    await assert.rejects(
+      () => client.getFixtures(),
+      (err: SportyBetError) => err.code === code,
+    );
   }
 });
 
 test("timeout maps to TIMEOUT after retries", async () => {
   globalThis.fetch = (async () => {
-    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+    throw Object.assign(new Error("This operation was aborted"), {
+      name: "AbortError",
+    });
   }) as typeof fetch;
   const client = testClient();
-  await assert.rejects(() => client.getFixtures(), (err: SportyBetError) => err.code === "TIMEOUT");
+  await assert.rejects(
+    () => client.getFixtures(),
+    (err: SportyBetError) => err.code === "TIMEOUT",
+  );
 });
 
 test("network error maps to NETWORK", async () => {
@@ -247,7 +382,10 @@ test("network error maps to NETWORK", async () => {
     throw new TypeError("fetch failed");
   }) as typeof fetch;
   const client = testClient();
-  await assert.rejects(() => client.getFixtures(), (err: SportyBetError) => err.code === "NETWORK");
+  await assert.rejects(
+    () => client.getFixtures(),
+    (err: SportyBetError) => err.code === "NETWORK",
+  );
 });
 
 test("malformed JSON response maps to MALFORMED_RESPONSE", async () => {
@@ -260,7 +398,10 @@ test("malformed JSON response maps to MALFORMED_RESPONSE", async () => {
 });
 
 test("upstream bizCode rejection includes validation stage and response diagnostics", async () => {
-  mockFetch(() => ({ status: 200, body: { bizCode: 5001, message: "event not open" } }));
+  mockFetch(() => ({
+    status: 200,
+    body: { bizCode: 5001, message: "event not open" },
+  }));
   const client = testClient();
   await assert.rejects(
     () => client.getFixtures({ stage: "validate_fetch" }),

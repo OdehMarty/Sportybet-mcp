@@ -12,10 +12,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadConfig, type AppConfig } from "./config.js";
-import {
-  SportyBetClient,
-  SportyBetError,
-} from "./client.js";
+import { SportyBetClient, SportyBetError } from "./client.js";
 import { sanitizeDiagnosticText } from "./diagnostics.js";
 import { logger } from "./logger.js";
 import {
@@ -103,7 +100,7 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
           success: false,
           latencyMs,
           errorCode: "INTERNAL",
-          message,
+          message: sanitizeDiagnosticText(message),
         });
         return {
           content: [
@@ -291,7 +288,9 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
           .max(20),
       },
     },
-    wrap("sportybet_book_bet", (args) => sportybetBookBet(client, args)),
+    wrap("sportybet_book_bet", (args) =>
+      client.withBookingDeadline(() => sportybetBookBet(client, args)),
+    ),
   );
 
   server.registerTool(

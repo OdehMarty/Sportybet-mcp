@@ -7,12 +7,34 @@ import { validateSelections, validateSelection } from "../src/validation.js";
 import type { RawTournament } from "../src/rawTypes.js";
 import type { SportyBetFixture, SportyBetSelection } from "../src/types.js";
 
-const fixtureFile = (name: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"));
-const fixtures = flattenFixtures((fixtureFile("fixtures.json") as { data: { tournaments: RawTournament[] } }).data.tournaments);
-const first = fixtures.find((f) => f.markets.some((m) => m.marketId === "1"))!;
+const fixtureFile = (name: string) =>
+  JSON.parse(
+    readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8"),
+  );
+const fixtures = flattenFixtures(
+  (fixtureFile("fixtures.json") as { data: { tournaments: RawTournament[] } })
+    .data.tournaments,
+);
+const firstFixture = fixtures.find((f) =>
+  f.markets.some((m) => m.marketId === "1"),
+)!;
+const first: SportyBetFixture = {
+  ...firstFixture,
+  startTimeMs: Date.now() + 60_000,
+  startTime: new Date(Date.now() + 60_000).toISOString(),
+  matchStatus: "Not start",
+};
 
-function validSelection(overrides: Partial<SportyBetSelection> = {}): SportyBetSelection {
-  return { eventId: first.eventId, marketId: "1", outcomeId: "1", specifier: null, ...overrides };
+function validSelection(
+  overrides: Partial<SportyBetSelection> = {},
+): SportyBetSelection {
+  return {
+    eventId: first.eventId,
+    marketId: "1",
+    outcomeId: "1",
+    specifier: null,
+    ...overrides,
+  };
 }
 
 test("valid selection passes", () => {
@@ -22,7 +44,10 @@ test("valid selection passes", () => {
 });
 
 test("invalid event handling: unknown event fails", () => {
-  const r = validateSelection(validSelection({ eventId: "sr:match:nonexistent" }), first);
+  const r = validateSelection(
+    validSelection({ eventId: "sr:match:nonexistent" }),
+    first,
+  );
   assert.equal(r.valid, false);
   assert.ok(r.errors[0]!.toLowerCase().includes("not in sportybet"));
 });
@@ -35,7 +60,10 @@ test("invalid market handling: unknown market fails and lists available", () => 
 });
 
 test("invalid outcome handling: unknown outcome fails and lists available", () => {
-  const r = validateSelection(validSelection({ marketId: "1", outcomeId: "424242" }), first);
+  const r = validateSelection(
+    validSelection({ marketId: "1", outcomeId: "424242" }),
+    first,
+  );
   assert.equal(r.valid, false);
   assert.ok(r.errors[0]!.includes("does not exist"));
   assert.ok(r.errors[0]!.includes("Available outcome ids"));
@@ -46,7 +74,12 @@ test("inactive outcome fails", () => {
     ...first,
     markets: first.markets.map((m) =>
       m.marketId === "1"
-        ? { ...m, outcomes: m.outcomes.map((o) => (o.outcomeId === "1" ? { ...o, isActive: false } : o)) }
+        ? {
+            ...m,
+            outcomes: m.outcomes.map((o) =>
+              o.outcomeId === "1" ? { ...o, isActive: false } : o,
+            ),
+          }
         : m,
     ),
   };
@@ -56,16 +89,39 @@ test("inactive outcome fails", () => {
 });
 
 test("expired/started event handling: past start time fails", () => {
-  const started: SportyBetFixture = { ...first, startTimeMs: Date.now() - 60_000, startTime: new Date(Date.now() - 60_000).toISOString(), matchStatus: "In play" };
+  const started: SportyBetFixture = {
+    ...first,
+    startTimeMs: Date.now() - 60_000,
+    startTime: new Date(Date.now() - 60_000).toISOString(),
+    matchStatus: "In play",
+  };
   const r = validateSelection(validSelection(), started);
   assert.equal(r.valid, false);
   assert.ok(r.errors.some((e) => e.toLowerCase().includes("started")));
 });
 
+test("event with missing kickoff time fails validation", () => {
+  const missingKickoff: SportyBetFixture = {
+    ...first,
+    startTimeMs: Number.NaN,
+  };
+  const r = validateSelection(validSelection(), missingKickoff);
+  assert.equal(r.valid, false);
+  assert.ok(r.errors.some((error) => error.includes("no valid kickoff time")));
+});
+
 test("specifier mismatch fails", () => {
   const ou = first.markets.find((m) => m.marketId === "18");
   if (!ou) return;
-  const r = validateSelection({ eventId: first.eventId, marketId: "18", outcomeId: ou.outcomes[0]!.outcomeId, specifier: "total=1.5" }, first);
+  const r = validateSelection(
+    {
+      eventId: first.eventId,
+      marketId: "18",
+      outcomeId: ou.outcomes[0]!.outcomeId,
+      specifier: "total=1.5",
+    },
+    first,
+  );
   assert.equal(r.valid, false);
   assert.ok(r.errors[0]!.includes("Specifier"));
 });

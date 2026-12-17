@@ -4,7 +4,12 @@
  * requested. If any hard validation fails, the booking must NOT be created.
  */
 import { oddsDrift } from "./odds.js";
-import type { SportyBetFixture, SportyBetMarket, SportyBetOutcome, SportyBetSelection } from "./types.js";
+import type {
+  SportyBetFixture,
+  SportyBetMarket,
+  SportyBetOutcome,
+  SportyBetSelection,
+} from "./types.js";
 
 export interface ValidationResult {
   selection: SportyBetSelection;
@@ -45,11 +50,20 @@ export function validateSelection(
     return { selection, valid: false, errors, warnings };
   }
 
-  if (fixture.startTimeMs && fixture.startTimeMs <= Date.now()) {
-    errors.push(`Event ${selection.eventId} (${fixture.homeTeam} vs ${fixture.awayTeam}) has already started or kicked off.`);
+  if (
+    !Number.isFinite(fixture.startTimeMs) ||
+    fixture.startTimeMs <= Date.now()
+  ) {
+    errors.push(
+      !Number.isFinite(fixture.startTimeMs)
+        ? `Event ${selection.eventId} has no valid kickoff time and cannot be safely validated.`
+        : `Event ${selection.eventId} (${fixture.homeTeam} vs ${fixture.awayTeam}) has already started or kicked off.`,
+    );
   }
   if (fixture.matchStatus && fixture.matchStatus !== "Not start") {
-    errors.push(`Event ${selection.eventId} has match status "${fixture.matchStatus}" and is not open for pre-match booking.`);
+    errors.push(
+      `Event ${selection.eventId} has match status "${fixture.matchStatus}" and is not open for pre-match booking.`,
+    );
   }
 
   // A single marketId can span several specifier lines (e.g. Over/Under has
@@ -61,9 +75,13 @@ export function validateSelection(
       (selection.specifier == null || m.specifier === selection.specifier),
   );
   if (!market) {
-    const sameId = fixture.markets.filter((m) => m.marketId === selection.marketId);
+    const sameId = fixture.markets.filter(
+      (m) => m.marketId === selection.marketId,
+    );
     if (sameId.length > 0 && selection.specifier != null) {
-      const specs = [...new Set(sameId.map((m) => m.specifier).filter(Boolean))];
+      const specs = [
+        ...new Set(sameId.map((m) => m.specifier).filter(Boolean)),
+      ];
       errors.push(
         `Market "${selection.marketId}" with specifier "${selection.specifier}" is not offered on ${fixture.homeTeam} vs ${fixture.awayTeam}. ` +
           `Available specifiers: ${specs.join(", ") || "none"}.`,
@@ -75,35 +93,66 @@ export function validateSelection(
       );
     }
   } else {
-    const outcome = market.outcomes.find((o) => o.outcomeId === selection.outcomeId);
+    const outcome = market.outcomes.find(
+      (o) => o.outcomeId === selection.outcomeId,
+    );
     if (!outcome) {
       errors.push(
         `Outcome "${selection.outcomeId}" does not exist on market "${market.marketName}" (${market.marketId}). ` +
           `Available outcome ids: ${market.outcomes.map((o) => o.outcomeId).join(", ") || "none"}.`,
       );
     } else if (!outcome.isActive) {
-      errors.push(`Outcome "${outcome.outcomeName}" (${outcome.outcomeId}) on ${fixture.homeTeam} vs ${fixture.awayTeam} is no longer available.`);
+      errors.push(
+        `Outcome "${outcome.outcomeName}" (${outcome.outcomeId}) on ${fixture.homeTeam} vs ${fixture.awayTeam} is no longer available.`,
+      );
     } else {
-      if (market.specifier && selection.specifier != null && selection.specifier !== market.specifier) {
+      if (
+        market.specifier &&
+        selection.specifier != null &&
+        selection.specifier !== market.specifier
+      ) {
         errors.push(
           `Specifier "${selection.specifier}" does not match the required specifier "${market.specifier}" for market "${market.marketName}".`,
         );
       }
-      if (selection.odds != null && Number.isFinite(outcome.odds) && outcome.odds > 0) {
+      if (
+        selection.odds != null &&
+        Number.isFinite(outcome.odds) &&
+        outcome.odds > 0
+      ) {
         const drift = oddsDrift(selection.odds, outcome.odds);
         const rel = Math.abs(outcome.odds - selection.odds) / outcome.odds;
-        if (drift != null && (drift >= DRIFT_ABS_THRESHOLD || rel >= DRIFT_REL_THRESHOLD)) {
+        if (
+          drift != null &&
+          (drift >= DRIFT_ABS_THRESHOLD || rel >= DRIFT_REL_THRESHOLD)
+        ) {
           warnings.push(
             `Odds for ${fixture.homeTeam} vs ${fixture.awayTeam} (${market.marketName}, ${outcome.outcomeName}) ` +
               `changed from ${selection.odds} to ${outcome.odds}. The booking code will reflect the live odds.`,
           );
         }
       }
-      return { selection, valid: errors.length === 0, errors, warnings, event: fixture, market, outcome };
+      return {
+        selection,
+        valid: errors.length === 0,
+        errors,
+        warnings,
+        event: fixture,
+        market,
+        outcome,
+      };
     }
   }
 
-  return { selection, valid: errors.length === 0, errors, warnings, event: fixture, market, outcome: market?.outcomes.find((o) => o.outcomeId === selection.outcomeId) };
+  return {
+    selection,
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    event: fixture,
+    market,
+    outcome: market?.outcomes.find((o) => o.outcomeId === selection.outcomeId),
+  };
 }
 
 export interface SelectionsValidation {
@@ -118,15 +167,20 @@ export function validateSelections(
   fixtures: SportyBetFixture[],
 ): SelectionsValidation {
   const byId = new Map(fixtures.map((f) => [f.eventId, f]));
-  const results = selections.map((s) => validateSelection(s, byId.get(s.eventId)));
+  const results = selections.map((s) =>
+    validateSelection(s, byId.get(s.eventId)),
+  );
 
-  const key = (s: SportyBetSelection) => `${s.eventId}|${s.marketId}|${s.outcomeId}`;
+  const key = (s: SportyBetSelection) =>
+    `${s.eventId}|${s.marketId}|${s.outcomeId}`;
   const seen = new Set<string>();
   for (const r of results) {
     const k = key(r.selection);
     if (seen.has(k)) {
       r.valid = false;
-      r.errors.push("Duplicate selection: the same event/market/outcome combination appears more than once.");
+      r.errors.push(
+        "Duplicate selection: the same event/market/outcome combination appears more than once.",
+      );
     }
     seen.add(k);
   }

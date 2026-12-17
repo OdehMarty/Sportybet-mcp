@@ -9,7 +9,11 @@ export interface SharedRateLimitResult {
 
 export interface SharedStore {
   getFixturePage(key: string): Promise<SportyBetFixture[] | null>;
-  setFixturePage(key: string, fixtures: SportyBetFixture[], ttlSeconds: number): Promise<void>;
+  setFixturePage(
+    key: string,
+    fixtures: SportyBetFixture[],
+    ttlSeconds: number,
+  ): Promise<void>;
   getCooldown(key: string): Promise<number | null>;
   setCooldown(key: string, until: number): Promise<void>;
   takeRateLimitSlot(
@@ -83,12 +87,16 @@ class UpstashSharedStore implements SharedStore {
     const result = await this.redis.eval<
       [string, string, string, string],
       unknown
-    >(RATE_LIMIT_SCRIPT, [key], [
-      String(now),
-      String(windowSeconds * 1000),
-      String(maxRequests),
-      `${now}:${Math.random().toString(36).slice(2)}`,
-    ]);
+    >(
+      RATE_LIMIT_SCRIPT,
+      [key],
+      [
+        String(now),
+        String(windowSeconds * 1000),
+        String(maxRequests),
+        `${now}:${Math.random().toString(36).slice(2)}`,
+      ],
+    );
     if (!Array.isArray(result) || result.length < 2) {
       throw new Error("Unexpected shared rate limiter response.");
     }
@@ -107,10 +115,13 @@ export function createSharedStore(
   if (!url && !token) return null;
   if (!url || !token) {
     logger.warn({
-      message: "Upstash Redis is partially configured; using in-memory cache and rate limiting.",
+      message:
+        "Upstash Redis is partially configured; using in-memory cache and rate limiting.",
       errorCode: "SHARED_STORE_CONFIG",
     });
     return null;
   }
-  return new UpstashSharedStore(new Redis({ url, token }));
+  return new UpstashSharedStore(
+    new Redis({ url, token, signal: () => AbortSignal.timeout(1_000) }),
+  );
 }
