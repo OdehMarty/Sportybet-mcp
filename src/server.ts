@@ -13,6 +13,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadConfig, type AppConfig } from "./config.js";
 import { SportyBetClient, SportyBetError } from "./client.js";
+import { sanitizeDiagnosticText } from "./diagnostics.js";
 import { logger } from "./logger.js";
 import {
   sportybetBookBet,
@@ -60,6 +61,12 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
             success: false,
             latencyMs,
             errorCode: err.code,
+            message: sanitizeDiagnosticText(err.message),
+            action: sanitizeDiagnosticText(err.action),
+            stage: err.stage,
+            upstreamHttpStatus: err.httpStatus,
+            upstreamResponseBody: err.upstreamResponseBody?.slice(0, 500),
+            retryAfterSeconds: err.retryAfterSeconds,
           });
           return {
             content: [
@@ -72,6 +79,10 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
                       code: err.code,
                       message: err.message,
                       action: err.action,
+                      stage: err.stage,
+                      ...(err.retryAfterSeconds === undefined
+                        ? {}
+                        : { retryAfterSeconds: err.retryAfterSeconds }),
                     },
                   },
                   null,
@@ -89,7 +100,7 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
           success: false,
           latencyMs,
           errorCode: "INTERNAL",
-          message,
+          message: sanitizeDiagnosticText(message),
         });
         return {
           content: [
@@ -277,7 +288,9 @@ export function createMcpServer(config: AppConfig = loadConfig()): McpServer {
           .max(20),
       },
     },
-    wrap("sportybet_book_bet", (args) => sportybetBookBet(client, args)),
+    wrap("sportybet_book_bet", (args) =>
+      client.withBookingDeadline(() => sportybetBookBet(client, args)),
+    ),
   );
 
   server.registerTool(

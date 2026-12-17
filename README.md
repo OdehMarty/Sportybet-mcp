@@ -66,7 +66,8 @@ Documented details:
 
 - **Base URL**: `https://www.sportybet.com` (env `SPORTYBET_API_BASE_URL`)
 - **Headers**: `Accept: application/json`, `Content-Type: application/json`,
-  `Current-Country: NG` (region-scoped; uppercase region code)
+  `Current-Country: NG` (region-scoped; uppercase region code), plus the
+  service's `Origin`, `Referer`, and `User-Agent: SportyBet-MCP/1.0.0`
 - **Fixtures params**: `sportId=sr:sport:1` (football), `marketId` (comma
   list, e.g. `1,18,10,29,11,26,36,14,60100`), `pageSize` (max 100),
   `pageNum`, `todayGames=false`, `timeline` (hours ahead, max 720),
@@ -130,11 +131,21 @@ Copy `.env.example` to `.env` (optional — everything has a working default):
 | `SPORTYBET_API_KEY` | *(empty)* | Reserved for a future third-party provider that requires one. The current service needs no key. |
 | `SPORTYBET_MIN_INTERVAL_MS` | `250` | Minimum spacing between requests |
 | `SPORTYBET_MAX_CONCURRENCY` | `4` | Max parallel requests |
-| `SPORTYBET_MAX_RETRIES` | `3` | Retries for GET requests (never for booking POST) |
+| `SPORTYBET_MAX_RETRIES` | `2` | Maximum retries for fixture fetches (capped at two; never for booking POST) |
 | `SPORTYBET_CACHE_TTL_MS` | `90000` | Fixture cache lifetime |
 | `SPORTYBET_TZ_OFFSET_MIN` | `60` | Local timezone offset (WAT) used for date filtering |
+| `UPSTASH_REDIS_REST_URL` | *(unset)* | Optional Upstash Redis REST URL for shared cache, rate limit, and cooldown |
+| `UPSTASH_REDIS_REST_TOKEN` | *(unset)* | Optional Upstash Redis REST token; set together with the URL |
+| `SPORTYBET_SHARED_RATE_LIMIT_MAX` | `120` | Shared outbound requests permitted per rate-limit window |
+| `SPORTYBET_SHARED_RATE_LIMIT_WINDOW_SECONDS` | `60` | Shared outbound rate-limit window |
+| `SPORTYBET_EGRESS_IP_BUCKET` | `default` | Stable identifier for the outbound egress/IP group used in shared rate-limit keys |
 
 `.env` is git-ignored. No credentials are required or hard-coded.
+For Vercel, configure both Upstash variables in Project Settings → Environment
+Variables to share fixture pages, the outbound request budget, and rate-limit
+cooldowns across serverless instances. Without them, the service logs a
+warning for incomplete configuration and falls back to in-memory caching and
+per-instance pacing; cross-instance coordination is then unavailable.
 
 ## Vercel deployment (HTTP MCP)
 
