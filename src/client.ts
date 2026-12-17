@@ -17,6 +17,7 @@
 import { loadConfig, type AppConfig } from "./config.js";
 import { logger } from "./logger.js";
 import { safeResponseBody } from "./diagnostics.js";
+import { randomUUID } from "node:crypto";
 import { flattenFixtures, normalizeBooking } from "./normalizers.js";
 import type { RawBookingResponse, RawUpcomingResponse } from "./rawTypes.js";
 import type {
@@ -69,6 +70,7 @@ const DEFAULT_TIMELINE_HOURS = 720;
 const MAX_FETCH_RETRY_ATTEMPTS = 3;
 const MAX_FETCH_RETRY_BUDGET_MS = 22_000;
 const MAX_BOOKING_BUDGET_MS = 26_000;
+const FIXTURE_LOCK_TTL_MS = 25_000;
 const inFlightFixturePages = new Map<string, Promise<SportyBetFixture[]>>();
 
 export class SportyBetClient {
@@ -625,24 +627,68 @@ export class SportyBetClient {
       const cached = await this.cacheGet(key);
       if (cached) return cached;
 
-      const params = new URLSearchParams({
-        sportId: SPORT_ID,
-        marketId: marketIds.join(","),
-        pageSize: String(pageSize),
-        pageNum: String(page),
-        todayGames: "false",
-        timeline: String(timelineHours),
-        _t: String(Date.now()),
-      });
-      const raw = await this.request<RawUpcomingResponse>(
-        `/factsCenter/pcUpcomingEvents?${params.toString()}`,
-        stage,
-      );
-      const bizError = this.bizError(raw, stage);
-      if (bizError) throw bizError;
-      const fixtures = flattenFixtures(raw.data?.tournaments);
-      await this.cacheSet(key, fixtures);
-      return fixtures;
+      const lockKey = `sportybet:v1:fixture-lock:${key}`;
+      const lockToken = randomUUID();
+      let ownsLock = false;
+      if (this.sharedStore && this.storeOperational) {
+        const waitDeadline = Date.now() + MAX_FETCH_RETRY_BUDGET_MS;
+        while (!ownsLock && this.storeOperational) {
+          try {
+            ownsLock = await this.sharedStore.acquireFixturePageLock(
+              lockKey,
+              lockToken,
+              FIXTURE_LOCK_TTL_MS,
+            );
+          } catch {
+            this.disableSharedStore("fixture lock acquisition");
+            break;
+          }
+          if (ownsLock) break;
+
+          const sharedCached = await this.cacheGet(key);
+          if (sharedCached) return sharedCached;
+          if (!this.storeOperational) break;
+          if (Date.now() >= waitDeadline) {
+            throw new SportyBetError(
+              "TIMEOUT",
+              "Timed out waiting for a shared fixture fetch to complete.",
+              "Wait before retrying; the shared fixture request is still in progress.",
+              stage,
+              true,
+            );
+          }
+          await sleep(150);
+        }
+      }
+
+      try {
+        const params = new URLSearchParams({
+          sportId: SPORT_ID,
+          marketId: marketIds.join(","),
+          pageSize: String(pageSize),
+          pageNum: String(page),
+          todayGames: "false",
+          timeline: String(timelineHours),
+          _t: String(Date.now()),
+        });
+        const raw = await this.request<RawUpcomingResponse>(
+          `/factsCenter/pcUpcomingEvents?${params.toString()}`,
+          stage,
+        );
+        const bizError = this.bizError(raw, stage);
+        if (bizError) throw bizError;
+        const fixtures = flattenFixtures(raw.data?.tournaments);
+        await this.cacheSet(key, fixtures);
+        return fixtures;
+      } finally {
+        if (ownsLock && this.sharedStore && this.storeOperational) {
+          try {
+            await this.sharedStore.releaseFixturePageLock(lockKey, lockToken);
+          } catch {
+            this.disableSharedStore("fixture lock release");
+          }
+        }
+      }
     })();
 
     inFlightFixturePages.set(key, pending);

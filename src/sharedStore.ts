@@ -14,6 +14,12 @@ export interface SharedStore {
     fixtures: SportyBetFixture[],
     ttlSeconds: number,
   ): Promise<void>;
+  acquireFixturePageLock(
+    key: string,
+    token: string,
+    ttlMs: number,
+  ): Promise<boolean>;
+  releaseFixturePageLock(key: string, token: string): Promise<void>;
   getCooldown(key: string): Promise<number | null>;
   setCooldown(key: string, until: number): Promise<void>;
   takeRateLimitSlot(
@@ -49,6 +55,13 @@ redis.call("SET", KEYS[1], expiresAt, "PX", ttl)
 return expiresAt
 `;
 
+const RELEASE_LOCK_SCRIPT = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`;
+
 class UpstashSharedStore implements SharedStore {
   constructor(private readonly redis: Redis) {}
 
@@ -63,6 +76,27 @@ class UpstashSharedStore implements SharedStore {
     ttlSeconds: number,
   ): Promise<void> {
     await this.redis.set(key, fixtures, { ex: Math.max(1, ttlSeconds) });
+  }
+
+  async acquireFixturePageLock(
+    key: string,
+    token: string,
+    ttlMs: number,
+  ): Promise<boolean> {
+    return (
+      (await this.redis.set(key, token, {
+        nx: true,
+        px: Math.max(1, ttlMs),
+      })) === "OK"
+    );
+  }
+
+  async releaseFixturePageLock(key: string, token: string): Promise<void> {
+    await this.redis.eval<[string], unknown>(
+      RELEASE_LOCK_SCRIPT,
+      [key],
+      [token],
+    );
   }
 
   async getCooldown(key: string): Promise<number | null> {

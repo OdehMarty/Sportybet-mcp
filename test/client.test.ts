@@ -31,6 +31,7 @@ const calls: FetchCall[] = [];
 class TestSharedStore implements SharedStore {
   readonly pages = new Map<string, SportyBetFixture[]>();
   readonly cooldowns = new Map<string, number>();
+  readonly locks = new Map<string, string>();
   rateLimitAllowed = true;
   unavailable = false;
 
@@ -42,6 +43,18 @@ class TestSharedStore implements SharedStore {
   async setFixturePage(key: string, fixtures: SportyBetFixture[]) {
     if (this.unavailable) throw new Error("store unavailable");
     this.pages.set(key, fixtures);
+  }
+
+  async acquireFixturePageLock(key: string, token: string) {
+    if (this.unavailable) throw new Error("store unavailable");
+    if (this.locks.has(key)) return false;
+    this.locks.set(key, token);
+    return true;
+  }
+
+  async releaseFixturePageLock(key: string, token: string) {
+    if (this.unavailable) throw new Error("store unavailable");
+    if (this.locks.get(key) === token) this.locks.delete(key);
   }
 
   async getCooldown(key: string) {
@@ -61,11 +74,13 @@ class TestSharedStore implements SharedStore {
 }
 
 function mockFetch(
-  handler: (call: FetchCall) => {
-    status: number;
-    body: unknown;
-    headers?: HeadersInit;
-  },
+  handler: (call: FetchCall) =>
+    | {
+        status: number;
+        body: unknown;
+        headers?: HeadersInit;
+      }
+    | Promise<{ status: number; body: unknown; headers?: HeadersInit }>,
 ) {
   calls.length = 0;
   globalThis.fetch = (async (
@@ -74,7 +89,7 @@ function mockFetch(
   ) => {
     const call = { url: String(url), init };
     calls.push(call);
-    const { status, body, headers } = handler(call);
+    const { status, body, headers } = await handler(call);
     return {
       ok: status >= 200 && status < 300,
       status,
@@ -148,6 +163,28 @@ test("in-flight fixture requests share one upstream fetch", async () => {
     client.getFixtures(),
     client.getFixtures(),
   ]);
+  assert.deepEqual(second, first);
+  assert.equal(calls.length, 1);
+});
+
+test("shared fixture lock deduplicates cache misses across clients", async () => {
+  const raw = fixtureFile("fixtures.json");
+  mockFetch(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return { status: 200, body: raw };
+  });
+  const store = new TestSharedStore();
+  const config = loadConfig({
+    SPORTYBET_MIN_INTERVAL_MS: "0",
+    SPORTYBET_CACHE_TTL_MS: "90000",
+  });
+  const firstClient = new SportyBetClient(config, store);
+  const secondClient = new SportyBetClient(config, store);
+  const [first, second] = await Promise.all([
+    firstClient.getFixtures(),
+    secondClient.getFixtures(),
+  ]);
+  assert.ok(first.length > 0);
   assert.deepEqual(second, first);
   assert.equal(calls.length, 1);
 });
@@ -266,11 +303,41 @@ test("booking with the reported selections reports a staged rate limit", async (
     },
   }));
   const selections = [
-    { eventId: "sr:match:77140682", marketId: "1", outcomeId: "3", odds: 1.03, specifier: null },
-    { eventId: "sr:match:77106898", marketId: "1", outcomeId: "1", odds: 1.1, specifier: null },
-    { eventId: "sr:match:74173386", marketId: "1", outcomeId: "1", odds: 1.06, specifier: null },
-    { eventId: "sr:match:74173388", marketId: "1", outcomeId: "1", odds: 1.21, specifier: null },
-    { eventId: "sr:match:74173416", marketId: "1", outcomeId: "1", odds: 1.24, specifier: null },
+    {
+      eventId: "sr:match:77140682",
+      marketId: "1",
+      outcomeId: "3",
+      odds: 1.03,
+      specifier: null,
+    },
+    {
+      eventId: "sr:match:77106898",
+      marketId: "1",
+      outcomeId: "1",
+      odds: 1.1,
+      specifier: null,
+    },
+    {
+      eventId: "sr:match:74173386",
+      marketId: "1",
+      outcomeId: "1",
+      odds: 1.06,
+      specifier: null,
+    },
+    {
+      eventId: "sr:match:74173388",
+      marketId: "1",
+      outcomeId: "1",
+      odds: 1.21,
+      specifier: null,
+    },
+    {
+      eventId: "sr:match:74173416",
+      marketId: "1",
+      outcomeId: "1",
+      odds: 1.24,
+      specifier: null,
+    },
   ];
   const client = testClient();
   await assert.rejects(
@@ -291,7 +358,11 @@ test("booking with the reported selections reports a staged rate limit", async (
       return true;
     },
   );
-  assert.equal(calls.length, 1, "validation rate limit must not trigger booking POST");
+  assert.equal(
+    calls.length,
+    1,
+    "validation rate limit must not trigger booking POST",
+  );
 });
 
 test("HTTP error with a rate-limit message maps without retry", async () => {
